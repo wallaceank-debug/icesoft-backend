@@ -1626,6 +1626,180 @@ app.put('/api/insumos/:id/abastecer', async (req, res) => {
 
 app.get('/api/produtos', async (req, res) => { try { res.json((await pool.query('SELECT * FROM produtos ORDER BY ordem ASC, id ASC')).rows.map(p => ({...p, preco: parseFloat(p.preco)}))); } catch (e) { res.status(500).json({erro:"Erro"}); }});
 app.put('/api/produtos/ordem', async (req, res) => { try { for (let p of req.body) { await pool.query('UPDATE produtos SET ordem = $1 WHERE id = $2', [p.ordem, p.id]); } res.json({ sucesso: true }); } catch (e) { res.status(500).json({erro: "Erro"}); } });
+
+// ==========================================
+// 🧮 MÓDULO DE PRECIFICAÇÃO (ATUALIZAÇÕES EM LOTE)
+// ==========================================
+
+// 1. Atualiza o custo de insumos em lote SEM mexer na quantidade do estoque e recalcula todas as fichas técnicas
+app.put('/api/insumos/custos-lote', async (req, res) => {
+    let client;
+    try {
+        const itens = Array.isArray(req.body.itens) ? req.body.itens : [];
+        if (itens.length === 0) return res.status(400).json({ erro: "Nenhum insumo enviado para atualizar." });
+
+        client = await pool.connect();
+        await client.query('BEGIN');
+
+        const mapaNovosCustos = {};
+        for (let item of itens) {
+            const idNum = Number(item.id);
+            const custoNum = parseFloat(item.custo);
+            if (!idNum || isNaN(custoNum) || custoNum < 0) continue;
+            await client.query('UPDATE insumos SET custo = $1 WHERE id = $2', [custoNum, idNum]);
+            mapaNovosCustos[idNum] = custoNum;
+        }
+
+        // Recalcula a ficha técnica de todos os Produtos que usam os insumos alterados
+        const produtos = await client.query("SELECT id, insumos_json FROM produtos WHERE insumos_json IS NOT NULL");
+        for (let p of produtos.rows) {
+            let insumos;
+            try { insumos = typeof p.insumos_json === 'string' ? JSON.parse(p.insumos_json) : (p.insumos_json || []); } catch (e) { continue; }
+            if (!Array.isArray(insumos) || insumos.length === 0) continue;
+
+            let mudou = false;
+            let novoCustoTotal = 0;
+            insumos.forEach(ins => {
+                const idIns = Number(ins.id_insumo);
+                if (mapaNovosCustos[idIns] !== undefined) {
+                    ins.custo_unitario = mapaNovosCustos[idIns];
+                    mudou = true;
+                }
+                novoCustoTotal += (Number(ins.qtd) || 0) * (Number(ins.custo_unitario) || 0);
+            });
+
+            if (mudou) {
+                await client.query(
+                    "UPDATE produtos SET insumos_json = $1, custo = $2 WHERE id = $3",
+                    [JSON.stringify(insumos), Number(novoCustoTotal.toFixed(2)), p.id]
+                );
+            }
+        }
+
+        // Recalcula a ficha técnica de todos os Adicionais dentro dos Grupos
+        const grupos = await client.query("SELECT id, itens FROM grupos_adicionais WHERE itens IS NOT NULL");
+        for (let g of grupos.rows) {
+            let itensGrupo;
+            try { itensGrupo = typeof g.itens === 'string' ? JSON.parse(g.itens) : (g.itens || []); } catch (e) { continue; }
+            if (!Array.isArray(itensGrupo) || itensGrupo.length === 0) continue;
+
+            let mudouGrupo = false;
+            itensGrupo.forEach(item => {
+                let insumosItem;
+                try { insumosItem = typeof item.insumos_json === 'string' ? JSON.parse(item.insumos_json) : (item.insumos_json || []); } catch (e) { return; }
+                if (!Array.isArray(insumosItem) || insumosItem.length === 0) return;
+
+                let mudouItem = false;
+                insumosItem.forEach(ins => {
+                    const idIns = Number(ins.id_insumo);
+                    if (mapaNovosCustos[idIns] !== undefined) {
+                        ins.custo_unitario = mapaNovosCustos[idIns];
+                        mudouItem = true;
+                        mudouGrupo = true;
+                    }
+                });
+                if (mudouItem) {
+                    item.insumos_json = JSON.stringify(insumosItem);
+                }
+            });
+
+            if (mudouGrupo) {
+                await client.query("UPDATE grupos_adicionais SET itens = $1 WHERE id = $2", [JSON.stringify(itensGrupo), g.id]);
+            }
+        }
+
+        await client.query('COMMIT');
+        res.json({ sucesso: true, atualizados: Object.keys(mapaNovosCustos).length });
+    } catch (e) {
+        if (client) await client.query('ROLLBACK');
+        console.error("Erro ao atualizar custos em lote:", e);
+        res.status(500).json({ erro: "Erro ao atualizar custos dos insumos." });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+// 2. Atualiza o preço de venda dos Produtos selecionados em uma única transação segura
+app.put('/api/produtos/precos-lote', async (req, res) => {
+    let client;
+    try {
+        const itens = Array.isArray(req.body.itens) ? req.body.itens : [];
+        if (itens.length === 0) return res.status(400).json({ erro: "Nenhum produto selecionado." });
+
+        client = await pool.connect();
+        await client.query('BEGIN');
+        let atualizados = 0;
+
+        for (let item of itens) {
+            const idNum = Number(item.id);
+            const precoNum = parseFloat(item.preco);
+            if (!idNum || isNaN(precoNum) || precoNum < 0) continue;
+            await client.query('UPDATE produtos SET preco = $1 WHERE id = $2', [Number(precoNum.toFixed(2)), idNum]);
+            atualizados++;
+        }
+
+        await client.query('COMMIT');
+        res.json({ sucesso: true, atualizados });
+    } catch (e) {
+        if (client) await client.query('ROLLBACK');
+        console.error("Erro ao atualizar preços dos produtos:", e);
+        res.status(500).json({ erro: "Erro ao salvar novos preços dos produtos." });
+    } finally {
+        if (client) client.release();
+    }
+});
+
+// 3. Atualiza os preços (Delivery e PDV) dos Adicionais selecionados
+app.put('/api/grupos/precos-lote', async (req, res) => {
+    let client;
+    try {
+        const itens = Array.isArray(req.body.itens) ? req.body.itens : [];
+        if (itens.length === 0) return res.status(400).json({ erro: "Nenhum adicional selecionado." });
+
+        client = await pool.connect();
+        await client.query('BEGIN');
+
+        // Agrupa as alterações por grupo_id para salvar cada grupo uma única vez
+        const porGrupo = {};
+        itens.forEach(it => {
+            const gId = Number(it.grupo_id);
+            if (!porGrupo[gId]) porGrupo[gId] = [];
+            porGrupo[gId].push(it);
+        });
+
+        let atualizados = 0;
+        for (let gId of Object.keys(porGrupo)) {
+            const resGrupo = await client.query('SELECT itens FROM grupos_adicionais WHERE id = $1', [Number(gId)]);
+            if (resGrupo.rows.length === 0) continue;
+
+            let listaItens;
+            try { listaItens = typeof resGrupo.rows[0].itens === 'string' ? JSON.parse(resGrupo.rows[0].itens) : (resGrupo.rows[0].itens || []); } catch (e) { continue; }
+            if (!Array.isArray(listaItens)) continue;
+
+            porGrupo[gId].forEach(alt => {
+                const idx = Number(alt.index);
+                if (listaItens[idx]) {
+                    const pDel = parseFloat(alt.preco);
+                    const pPdv = parseFloat(alt.preco_pdv);
+                    if (!isNaN(pDel) && pDel >= 0) listaItens[idx].preco = Number(pDel.toFixed(2));
+                    if (!isNaN(pPdv) && pPdv >= 0) listaItens[idx].preco_pdv = Number(pPdv.toFixed(2));
+                    atualizados++;
+                }
+            });
+
+            await client.query('UPDATE grupos_adicionais SET itens = $1 WHERE id = $2', [JSON.stringify(listaItens), Number(gId)]);
+        }
+
+        await client.query('COMMIT');
+        res.json({ sucesso: true, atualizados });
+    } catch (e) {
+        if (client) await client.query('ROLLBACK');
+        console.error("Erro ao atualizar preços dos adicionais:", e);
+        res.status(500).json({ erro: "Erro ao salvar novos preços dos adicionais." });
+    } finally {
+        if (client) client.release();
+    }
+});
 async function garantirEstruturaProdutos() {
     try {
         await pool.query("ALTER TABLE produtos ADD COLUMN IF NOT EXISTS is_combo BOOLEAN DEFAULT false").catch(()=>null);
