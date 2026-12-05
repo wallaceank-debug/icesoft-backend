@@ -4139,5 +4139,456 @@ setInterval(async () => {
     }
 }, 60 * 1000);
 
+// ==========================================
+// 📡 RADAR DE RITMO DO DIA (PREVISÃO E CURVA ACUMULADA DE 5 EM 5 MIN)
+// ==========================================
+app.get('/api/relatorios/ritmo-hoje', verificarToken, async (req, res) => {
+    try {
+        const metrica = req.query.metrica === 'faturamento' ? 'faturamento' : 'pedidos';
+        const canal = ['delivery', 'salao'].includes(req.query.canal) ? req.query.canal : 'todos';
+
+        // 1. Descobre data e minuto exatos de AGORA no fuso de Brasília
+        const agora = new Date();
+        const partesSP = new Intl.DateTimeFormat('en-CA', {
+            timeZone: 'America/Sao_Paulo',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false
+        }).formatToParts(agora);
+
+        const getParte = (tipo) => partesSP.find(p => p.type === tipo)?.value || '00';
+        const hojeStr = `${getParte('year')}-${getParte('month')}-${getParte('day')}`;
+        const horaAgora = parseInt(getParte('hour'), 10) % 24;
+        const minAgora = parseInt(getParte('minute'), 10);
+        const agoraMinutos = horaAgora * 60 + minAgora;
+        const dowHoje = new Date(`${hojeStr}T12:00:00Z`).getUTCDay();
+        const nomesDias = ['Domingo', 'Segunda-feira', 'Terça-feira', 'Quarta-feira', 'Quinta-feira', 'Sexta-feira', 'Sábado'];
+
+        const addDiasYMD = (ymd, delta) => {
+            const d = new Date(`${ymd}T12:00:00Z`);
+            d.setUTCDate(d.getUTCDate() + delta);
+            return d.toISOString().slice(0, 10);
+        };
+
+        const formatarMinutos = (m) => {
+            const h = Math.floor(m / 60);
+            const min = m % 60;
+            return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+        };
+
+        // 2. Calendário inteligente de feriados (Nacionais + Móveis + RJ + Quatis)
+        const calcularPascoa = (ano) => {
+            const a = ano % 19;
+            const b = Math.floor(ano / 100);
+            const c = ano % 100;
+            const d = Math.floor(b / 4);
+            const e = b % 4;
+            const f = Math.floor((b + 8) / 25);
+            const g = Math.floor((b - f + 1) / 3);
+            const h = (19 * a + b - d - g + 15) % 30;
+            const i = Math.floor(c / 4);
+            const k = c % 4;
+            const l = (32 + 2 * e + 2 * i - h - k) % 7;
+            const m = Math.floor((a + 11 * h + 22 * l) / 451);
+            const mes = Math.floor((h + l - 7 * m + 114) / 31);
+            const dia = ((h + l - 7 * m + 114) % 31) + 1;
+            return `${ano}-${String(mes).padStart(2, '0')}-${String(dia).padStart(2, '0')}`;
+        };
+
+        const cacheFeriadosAno = {};
+        const ehFeriado = (ymd) => {
+            const ano = parseInt(ymd.slice(0, 4), 10);
+            if (!cacheFeriadosAno[ano]) {
+                const pascoa = calcularPascoa(ano);
+                const fixos = [
+                    `${ano}-01-01`, // Ano Novo
+                    `${ano}-04-21`, // Tiradentes
+                    `${ano}-04-23`, // São Jorge (RJ)
+                    `${ano}-05-01`, // Dia do Trabalho
+                    `${ano}-09-07`, // Independência
+                    `${ano}-10-12`, // N. Sra. Aparecida
+                    `${ano}-11-02`, // Finados
+                    `${ano}-11-15`, // Proclamação da República
+                    `${ano}-11-20`, // Consciência Negra
+                    `${ano}-11-25`, // Emancipação de Quatis
+                    `${ano}-12-25`  // Natal
+                ];
+                const moveis = [
+                    addDiasYMD(pascoa, -48), // Segunda de Carnaval
+                    addDiasYMD(pascoa, -47), // Terça de Carnaval
+                    addDiasYMD(pascoa, -2),  // Sexta-Feira Santa
+                    pascoa,                  // Páscoa
+                    addDiasYMD(pascoa, 60)   // Corpus Christi
+                ];
+                cacheFeriadosAno[ano] = new Set([...fixos, ...moveis]);
+            }
+            return cacheFeriadosAno[ano].has(ymd);
+        };
+
+        // 3. Funções matemáticas (Percentil / Mediana) e filtro de canal (igual ao Dashboard)
+        const percentil = (arr, p) => {
+            if (!arr || arr.length === 0) return 0;
+            const ord = [...arr].sort((a, b) => a - b);
+            if (ord.length === 1) return ord[0];
+            const pos = (ord.length - 1) * p;
+            const base = Math.floor(pos);
+            const resto = pos - base;
+            return ord[base + 1] !== undefined
+                ? ord[base] + resto * (ord[base + 1] - ord[base])
+                : ord[base];
+        };
+
+        const ehOrigemDelivery = (origem) => {
+            const o = String(origem || 'Balcão').toLowerCase();
+            return o.includes('delivery') || o.includes('ifood') || o.includes('aiqfome') ||
+                   o.includes('whatsapp') || o.includes('cardápio') || o.includes('cardapio') || o.includes('online');
+        };
+
+        // 4. Busca 140 dias de vendas válidas em 1 consulta leve (cobre 8 semanas + calibragem + teste no passado)
+        const dataInicioBusca = addDiasYMD(hojeStr, -140);
+        const vendasRes = await pool.query(`
+            SELECT
+                TO_CHAR(data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM-DD') AS dia,
+                (EXTRACT(HOUR FROM (data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo'))::int * 60 +
+                 EXTRACT(MINUTE FROM (data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo'))::int) AS minuto_dia,
+                valor_total,
+                origem
+            FROM vendas
+            WHERE COALESCE(status, '') NOT ILIKE '%cancelad%'
+              AND LOWER(TRIM(COALESCE(status, ''))) != 'aguardando pagamento'
+              AND (data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo')::date >= $1::date
+              AND (data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo')::date <= $2::date
+        `, [dataInicioBusca, hojeStr]);
+
+        // Agrupa as vendas por dia respeitando o canal escolhido
+        const vendasPorDia = {};
+        const diasComMovimentoGeral = new Set();
+
+        vendasRes.rows.forEach(r => {
+            diasComMovimentoGeral.add(r.dia);
+            const isDel = ehOrigemDelivery(r.origem);
+            if (canal === 'delivery' && !isDel) return;
+            if (canal === 'salao' && isDel) return;
+
+            if (!vendasPorDia[r.dia]) vendasPorDia[r.dia] = [];
+            vendasPorDia[r.dia].push({
+                minuto: parseInt(r.minuto_dia, 10) || 0,
+                valor: metrica === 'faturamento' ? (parseFloat(r.valor_total) || 0) : 1
+            });
+        });
+
+        const totalDoDia = (ymd) => (vendasPorDia[ymd] || []).reduce((acc, v) => acc + v.valor, 0);
+        const acumuladoAte = (ymd, limiteMin) => (vendasPorDia[ymd] || []).reduce((acc, v) => v.minuto <= limiteMin ? acc + v.valor : acc, 0);
+
+        // 5. Seleciona as últimas 8 ocorrências do mesmo dia da semana (pulando feriados e loja fechada)
+        const buscarUltimasSemanas = (dataBase, limiteQtd = 8) => {
+            const lista = [];
+            const feriadosPulados = [];
+            for (let sem = 1; sem <= 18 && lista.length < limiteQtd; sem++) {
+                const d = addDiasYMD(dataBase, -7 * sem);
+                if (d < dataInicioBusca) break;
+                if (ehFeriado(d)) {
+                    feriadosPulados.push(d);
+                    continue;
+                }
+                if (!diasComMovimentoGeral.has(d)) continue; // Loja fechada
+                lista.push(d);
+            }
+            return { lista, feriadosPulados };
+        };
+
+        const { lista: diasReferencia, feriadosPulados } = buscarUltimasSemanas(hojeStr, 8);
+
+        // 6. Descobre janela de expediente (lê horários da loja + expande se houver venda fora do horário)
+        let minInicio = 13 * 60; // Padrão 13:00
+        let minFim = 23 * 60;    // Padrão 23:00
+        try {
+            const confHor = await pool.query("SELECT valor FROM configuracoes WHERE chave = 'horarios_funcionamento_auto' LIMIT 1");
+            if (confHor.rows.length > 0 && confHor.rows[0].valor) {
+                const horarios = JSON.parse(confHor.rows[0].valor);
+                const cfgHoje = horarios[dowHoje];
+                if (cfgHoje && cfgHoje.abre && cfgHoje.fecha) {
+                    const [hA, mA] = cfgHoje.abre.split(':').map(Number);
+                    const [hF, mF] = cfgHoje.fecha.split(':').map(Number);
+                    if (!isNaN(hA) && !isNaN(mA)) minInicio = hA * 60 + mA;
+                    if (!isNaN(hF) && !isNaN(mF)) {
+                        const calcFim = hF * 60 + mF;
+                        minFim = calcFim <= minInicio ? (23 * 60 + 55) : calcFim;
+                    }
+                }
+            }
+        } catch (e) {}
+
+        // Ajusta a janela para não cortar nenhuma venda real dos dias comparados
+        const diasJanela = [hojeStr, ...diasReferencia];
+        let menorMinVenda = null;
+        let maiorMinVenda = null;
+        diasJanela.forEach(d => {
+            (vendasPorDia[d] || []).forEach(v => {
+                if (menorMinVenda === null || v.minuto < menorMinVenda) menorMinVenda = v.minuto;
+                if (maiorMinVenda === null || v.minuto > maiorMinVenda) maiorMinVenda = v.minuto;
+            });
+        });
+        if (menorMinVenda !== null && menorMinVenda < minInicio) minInicio = Math.max(0, menorMinVenda);
+        if (maiorMinVenda !== null && maiorMinVenda > minFim) minFim = Math.min(1435, maiorMinVenda);
+
+        minInicio = Math.floor(minInicio / 5) * 5;
+        minFim = Math.min(1435, Math.ceil(minFim / 5) * 5);
+        if (minFim <= minInicio) { minInicio = 13 * 60; minFim = 23 * 60; }
+
+        // Gera a régua de 5 em 5 minutos
+        const slots = [];
+        for (let m = minInicio; m <= minFim; m += 5) {
+            slots.push(m);
+        }
+
+        // Minuto de corte atual (arredondado de 5 em 5 min)
+        const agoraSlot = Math.floor(agoraMinutos / 5) * 5;
+        const antesDaAbertura = agoraSlot < minInicio;
+        const minCorte = antesDaAbertura ? minInicio : Math.min(agoraSlot, minFim);
+
+        // 7. Monta as curvas acumuladas de 5 em 5 minutos (Hoje, Mediana, Q1, Q3)
+        const labels = [];
+        const serieHoje = [];
+        const serieMediana = [];
+        const serieQ1 = [];
+        const serieQ3 = [];
+
+        slots.forEach(m => {
+            labels.push(formatarMinutos(m));
+            const valsRef = diasReferencia.map(d => acumuladoAte(d, m));
+            serieMediana.push(Number(percentil(valsRef, 0.5).toFixed(2)));
+            serieQ1.push(Number(percentil(valsRef, 0.25).toFixed(2)));
+            serieQ3.push(Number(percentil(valsRef, 0.75).toFixed(2)));
+
+            if (!antesDaAbertura && m <= minCorte) {
+                serieHoje.push(Number(acumuladoAte(hojeStr, m).toFixed(2)));
+            } else {
+                serieHoje.push(null);
+            }
+        });
+
+        // 8. Calibragem pelo "Pulso da Semana" (compara últimos 2 dias fechados com a mediana deles próprios)
+        const calcularFatorSemana = (dataAlvo) => {
+            const razoes = [];
+            const diasUsados = [];
+            for (let dBack = 1; dBack <= 6 && razoes.length < 2; dBack++) {
+                const diaAnt = addDiasYMD(dataAlvo, -dBack);
+                if (ehFeriado(diaAnt) || !diasComMovimentoGeral.has(diaAnt)) continue;
+                const totalAnt = totalDoDia(diaAnt);
+                const { lista: refsAnt } = buscarUltimasSemanas(diaAnt, 8);
+                if (refsAnt.length < 2) continue;
+                const medAnt = percentil(refsAnt.map(x => totalDoDia(x)), 0.5);
+                if (medAnt > 0) {
+                    const razao = Math.min(1.6, Math.max(0.4, totalAnt / medAnt));
+                    razoes.push(razao);
+                    diasUsados.push({
+                        dia: diaAnt,
+                        total: Number(totalAnt.toFixed(2)),
+                        mediana: Number(medAnt.toFixed(2)),
+                        pct: Math.round((totalAnt / medAnt - 1) * 100)
+                    });
+                }
+            }
+            if (razoes.length === 0) return { fator: 1, diasUsados };
+            const mediaRazao = razoes.reduce((a, b) => a + b, 0) / razoes.length;
+            const fatorLimitado = Math.min(1.35, Math.max(0.70, mediaRazao));
+            return { fator: Number(fatorLimitado.toFixed(3)), diasUsados };
+        };
+
+        const pulsoSemana = calcularFatorSemana(hojeStr);
+        const fatorSemana = pulsoSemana.fator;
+
+        // 9. Projeção de fechamento com trava de segurança (blend suave)
+        const calcularProjecao = (valAtual, medAteAgora, medFinal, fatorSem) => {
+            const baseSemana = medFinal * fatorSem;
+            if (medFinal <= 0) return valAtual;
+            const progresso = medAteAgora / medFinal;
+
+            // Trava de segurança: nos primeiros 12% do volume esperado, não multiplica 1 ou 2 pedidos cegamente
+            let pesoHoje = 0;
+            if (progresso >= 0.99) {
+                pesoHoje = 1;
+            } else if (progresso > 0.12) {
+                pesoHoje = Math.min(0.85, ((progresso - 0.12) / 0.88) * 0.85);
+            }
+
+            const estProporcionalBruta = medAteAgora > 0 ? (valAtual / progresso) : baseSemana;
+            const estProporcional = Math.min(medFinal * 2.2, Math.max(medFinal * 0.4, estProporcionalBruta));
+            const estAditiva = valAtual + Math.max(0, (medFinal - medAteAgora) * fatorSem);
+            const ritmoHoje = (estProporcional * 0.5) + (estAditiva * 0.5);
+
+            const proj = (baseSemana * (1 - pesoHoje)) + (ritmoHoje * pesoHoje);
+            return Math.max(valAtual, proj);
+        };
+
+        const valorHojeAtual = antesDaAbertura ? 0 : acumuladoAte(hojeStr, minCorte);
+        const medianaAteAgora = percentil(diasReferencia.map(d => acumuladoAte(d, minCorte)), 0.5);
+        const q1AteAgora = percentil(diasReferencia.map(d => acumuladoAte(d, minCorte)), 0.25);
+        const q3AteAgora = percentil(diasReferencia.map(d => acumuladoAte(d, minCorte)), 0.75);
+        const medianaFinal = serieMediana[serieMediana.length - 1] || 0;
+        const q1Final = serieQ1[serieQ1.length - 1] || 0;
+        const q3Final = serieQ3[serieQ3.length - 1] || 0;
+
+        const projecaoFinal = calcularProjecao(valorHojeAtual, medianaAteAgora, medianaFinal, fatorSemana);
+
+        // Curva pontilhada de projeção de agora até o fechamento
+        const serieProjecao = slots.map((m, idx) => {
+            if (antesDaAbertura) {
+                return Number((serieMediana[idx] * fatorSemana).toFixed(2));
+            }
+            if (m < minCorte) return null;
+            if (m === minCorte) return Number(valorHojeAtual.toFixed(2));
+            const restanteMediana = Math.max(0, medianaFinal - medianaAteAgora);
+            const avancoMediana = Math.max(0, serieMediana[idx] - medianaAteAgora);
+            const frac = restanteMediana > 0
+                ? avancoMediana / restanteMediana
+                : (m - minCorte) / Math.max(1, minFim - minCorte);
+            const pontoProj = valorHojeAtual + frac * Math.max(0, projecaoFinal - valorHojeAtual);
+            return Number(pontoProj.toFixed(2));
+        });
+
+        // 10. Teste de precisão no passado (Backtest honesto na metade do expediente)
+        const minMeioExpediente = Math.floor((minInicio + minFim) / 2);
+        let somaErroMetodo = 0;
+        let somaErroMediana = 0;
+        let qtdTestes = 0;
+
+        diasReferencia.forEach(diaPassado => {
+            const { lista: refsPassado } = buscarUltimasSemanas(diaPassado, 8);
+            if (refsPassado.length < 3) return;
+            const realFinal = totalDoDia(diaPassado);
+            const realMeio = acumuladoAte(diaPassado, minMeioExpediente);
+            const medFinalAnt = percentil(refsPassado.map(x => totalDoDia(x)), 0.5);
+            const medMeioAnt = percentil(refsPassado.map(x => acumuladoAte(x, minMeioExpediente)), 0.5);
+            const { fator: fatorAnt } = calcularFatorSemana(diaPassado);
+            const prevMetodo = calcularProjecao(realMeio, medMeioAnt, medFinalAnt, fatorAnt);
+
+            somaErroMetodo += Math.abs(prevMetodo - realFinal);
+            somaErroMediana += Math.abs(medFinalAnt - realFinal);
+            qtdTestes++;
+        });
+
+        // 11. Pulso do Cardápio Digital (Visitantes únicos hoje até agora vs. mediana das 8 semanas)
+        const datasFunil = [hojeStr, ...diasReferencia];
+        const funilRes = await pool.query(`
+            SELECT
+                TO_CHAR(data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo', 'YYYY-MM-DD') AS dia,
+                sessao_id,
+                MIN(
+                    EXTRACT(HOUR FROM (data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo'))::int * 60 +
+                    EXTRACT(MINUTE FROM (data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo'))::int
+                ) AS primeiro_minuto
+            FROM funil_eventos
+            WHERE evento = 'Visitou o Cardápio'
+              AND sessao_id IS NOT NULL
+              AND (data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo')::date = ANY($1::date[])
+            GROUP BY dia, sessao_id
+        `, [datasFunil]);
+
+        const visitasPorDia = {};
+        funilRes.rows.forEach(r => {
+            if (!visitasPorDia[r.dia]) visitasPorDia[r.dia] = [];
+            visitasPorDia[r.dia].push(parseInt(r.primeiro_minuto, 10) || 0);
+        });
+
+        const contarVisitasAte = (d, lim) => (visitasPorDia[d] || []).filter(m => m <= lim).length;
+        const visitasHojeAteAgora = contarVisitasAte(hojeStr, minCorte);
+        const visitasMedianaAteAgora = Math.round(percentil(diasReferencia.map(d => contarVisitasAte(d, minCorte)), 0.5));
+
+        // 12. Diagnóstico prático para decisão durante o expediente
+        let statusRitmo = 'normal';
+        let tituloDiagnostico = `Ritmo dentro do normal para ${nomesDias[dowHoje]}`;
+        let textoDiagnostico = 'O movimento acumulado está dentro da faixa habitual das últimas 8 semanas.';
+
+        if (antesDaAbertura) {
+            statusRitmo = 'aguardando';
+            tituloDiagnostico = `Aguardando início do movimento (${formatarMinutos(minInicio)})`;
+            textoDiagnostico = 'A projeção inicial usa a mediana das últimas 8 semanas calibrada pelo pulso dos últimos dias.';
+        } else if (valorHojeAtual > q3AteAgora && valorHojeAtual > 0) {
+            statusRitmo = 'acima';
+            tituloDiagnostico = 'Ritmo acelerado — acima da faixa normal';
+            textoDiagnostico = 'Dia quente! Vale antecipar reposição de açaí, frutas, cremes e embalagens antes do pico.';
+        } else if (valorHojeAtual < q1AteAgora && medianaAteAgora > 0) {
+            statusRitmo = 'abaixo';
+            if (visitasMedianaAteAgora >= 5 && visitasHojeAteAgora >= visitasMedianaAteAgora * 0.95) {
+                tituloDiagnostico = 'Cardápio com visitas, mas vendas abaixo do normal';
+                textoDiagnostico = 'Tem cliente olhando o cardápio sem fechar pedido. Vale revisar tempo de entrega ou soltar um cupom relâmpago.';
+            } else {
+                tituloDiagnostico = 'Movimento abaixo da faixa normal';
+                textoDiagnostico = 'Bom momento para postar um Story de desejo ou ativar uma ação rápida no WhatsApp para aquecer o caixa.';
+            }
+        }
+
+        // 13. Tabela de transparência dos dias que entraram na conta
+        const tabelaDias = diasReferencia.map(d => ({
+            data: d.split('-').reverse().slice(0, 2).join('/'),
+            data_iso: d,
+            ate_agora: Number(acumuladoAte(d, minCorte).toFixed(2)),
+            total_dia: Number(totalDoDia(d).toFixed(2))
+        }));
+
+        res.json({
+            metrica,
+            canal,
+            hoje: hojeStr,
+            dia_semana: nomesDias[dowHoje],
+            eh_feriado_hoje: ehFeriado(hojeStr),
+            hora_atual: formatarMinutos(agoraMinutos),
+            hora_corte: formatarMinutos(minCorte),
+            antes_da_abertura: antesDaAbertura,
+            janela: { inicio: formatarMinutos(minInicio), fim: formatarMinutos(minFim) },
+            resumo: {
+                hoje_atual: Number(valorHojeAtual.toFixed(2)),
+                mediana_ate_agora: Number(medianaAteAgora.toFixed(2)),
+                q1_ate_agora: Number(q1AteAgora.toFixed(2)),
+                q3_ate_agora: Number(q3AteAgora.toFixed(2)),
+                projecao_final: Number(projecaoFinal.toFixed(2)),
+                mediana_final: Number(medianaFinal.toFixed(2)),
+                q1_final: Number(q1Final.toFixed(2)),
+                q3_final: Number(q3Final.toFixed(2)),
+                variacao_vs_mediana_pct: medianaAteAgora > 0
+                    ? Math.round(((valorHojeAtual - medianaAteAgora) / medianaAteAgora) * 100)
+                    : 0
+            },
+            pulso_semana: {
+                fator: fatorSemana,
+                variacao_pct: Math.round((fatorSemana - 1) * 100),
+                dias_usados: pulsoSemana.diasUsados
+            },
+            backtest: {
+                dias_testados: qtdTestes,
+                erro_metodo: qtdTestes > 0 ? Number((somaErroMetodo / qtdTestes).toFixed(1)) : null,
+                erro_mediana: qtdTestes > 0 ? Number((somaErroMediana / qtdTestes).toFixed(1)) : null
+            },
+            pulso_cardapio: {
+                visitas_hoje: visitasHojeAteAgora,
+                visitas_mediana: visitasMedianaAteAgora
+            },
+            diagnostico: {
+                status: statusRitmo,
+                titulo: tituloDiagnostico,
+                texto: textoDiagnostico
+            },
+            grafico: {
+                labels,
+                hoje: serieHoje,
+                mediana: serieMediana,
+                q1: serieQ1,
+                q3: serieQ3,
+                projecao: serieProjecao
+            },
+            tabela_dias: tabelaDias,
+            feriados_pulados: feriadosPulados.map(d => d.split('-').reverse().slice(0, 2).join('/'))
+        });
+    } catch (e) {
+        console.error("Erro no Radar de Ritmo:", e);
+        res.status(500).json({ erro: "Erro ao calcular o radar de ritmo do dia." });
+    }
+});
+
 const PORTA = process.env.PORT || 3000;
 server.listen(PORTA, () => console.log(`🚀 Servidor Icesoft v5.0 (com WebSockets) na porta ${PORTA}!`));
