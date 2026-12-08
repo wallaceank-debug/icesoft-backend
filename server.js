@@ -1509,6 +1509,74 @@ app.put('/api/insumos/:id/sincronizar', async (req, res) => {
     } catch (e) { res.status(500).json({erro: "Erro ao sincronizar estoque"}); }
 });
 
+// 🍔 Recalcula e sincroniza a coluna produtos.custo de todos os Combos ativos/cadastrados
+async function recalcularCustoCombos(dbClient = pool) {
+    const resProd = await dbClient.query(
+        "SELECT id, custo, insumos_json, is_combo, combo_itens FROM produtos"
+    );
+    const porId = {};
+    resProd.rows.forEach(p => { porId[Number(p.id)] = p; });
+
+    const parseArr = (val) => {
+        if (Array.isArray(val)) return val;
+        if (typeof val === 'string') {
+            try {
+                const parsed = JSON.parse(val);
+                return Array.isArray(parsed) ? parsed : [];
+            } catch (e) { return []; }
+        }
+        return [];
+    };
+
+    const calcularCustoUnitario = (idProd, visitados = new Set()) => {
+        const idNum = Number(idProd);
+        const prod = porId[idNum];
+        if (!prod || visitados.has(idNum)) return 0;
+        visitados.add(idNum);
+
+        const ficha = parseArr(prod.insumos_json);
+        let custoProprio = 0;
+        if (ficha.length > 0) {
+            ficha.forEach(ins => {
+                custoProprio += (Number(ins.qtd) || 0) * (Number(ins.custo_unitario) || 0);
+            });
+        } else if (!prod.is_combo) {
+            custoProprio = Number(prod.custo) || 0;
+        }
+
+        if (!prod.is_combo) return custoProprio;
+
+        const filhos = parseArr(prod.combo_itens);
+        if (filhos.length === 0) {
+            return ficha.length > 0 ? custoProprio : (Number(prod.custo) || 0);
+        }
+
+        let custoFilhos = 0;
+        filhos.forEach(filho => {
+            const qtdFilho = Number(filho.quantidade) || 1;
+            custoFilhos += calcularCustoUnitario(filho.produto_id, new Set(visitados)) * qtdFilho;
+        });
+
+        return custoProprio + custoFilhos;
+    };
+
+    for (let prod of resProd.rows) {
+        if (!prod.is_combo) continue;
+        const filhos = parseArr(prod.combo_itens);
+        if (filhos.length === 0) continue;
+
+        const novoCusto = Number(calcularCustoUnitario(prod.id).toFixed(2));
+        const custoAtual = Number(prod.custo) || 0;
+
+        if (Math.abs(novoCusto - custoAtual) > 0.001) {
+            await dbClient.query(
+                "UPDATE produtos SET custo = $1 WHERE id = $2",
+                [novoCusto, prod.id]
+            );
+        }
+    }
+}
+
 // 👇 NOVO: Rota para Lançar Compra / Abastecer Estoque (Integrada ao Financeiro)
 app.put('/api/insumos/:id/abastecer', async (req, res) => {
     try {
@@ -1612,6 +1680,7 @@ app.put('/api/insumos/:id/abastecer', async (req, res) => {
                     );
                 }
             }
+        await recalcularCustoCombos(pool);
         } catch (erroFicha) {
             console.error("Erro ao atualizar fichas técnicas:", erroFicha);
         }
@@ -1708,6 +1777,7 @@ app.put('/api/insumos/custos-lote', async (req, res) => {
             }
         }
 
+        await recalcularCustoCombos(client);
         await client.query('COMMIT');
         res.json({ sucesso: true, atualizados: Object.keys(mapaNovosCustos).length });
     } catch (e) {
@@ -1886,7 +1956,10 @@ app.post('/api/produtos', async (req, res) => {
                 normalizarJsonArray(p.combo_itens)
             ]
         );
-        res.json({ sucesso: true, produto: result.rows[0] }); 
+        if (Boolean(p.is_combo)) {
+            await recalcularCustoCombos(pool);
+        }
+        res.json({ sucesso: true, produto: result.rows[0] });
     } catch (e) { 
         console.error("Erro ao criar produto:", e);
         res.status(500).json({ erro: "Erro ao criar produto", detalhe: e.message }); 
@@ -1939,7 +2012,8 @@ app.put('/api/produtos/:id', async (req, res) => {
                 req.params.id
             ]
         );
-        res.json({ sucesso: true, produto: result.rows[0] }); 
+        await recalcularCustoCombos(pool);
+        res.json({ sucesso: true, produto: result.rows[0] });
     } catch (e) { 
         console.error("Erro ao atualizar produto:", e);
         res.status(500).json({ erro: "Erro ao atualizar produto", detalhe: e.message }); 
