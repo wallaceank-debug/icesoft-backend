@@ -213,6 +213,7 @@ pool.connect()
         await pool.query("ALTER TABLE produtos ADD COLUMN IF NOT EXISTS mostrar_estoque BOOLEAN DEFAULT false");
         // 👇 NOVO: Limites personalizados de grupos por produto (Estilo iFood)
         await pool.query("ALTER TABLE produtos ADD COLUMN IF NOT EXISTS limites_grupos JSONB DEFAULT '{}'");
+        await pool.query("ALTER TABLE produtos ADD COLUMN IF NOT EXISTS minimos_grupos JSONB DEFAULT '{}'");
         // 👇 NOVO: Adiciona a coluna de custo para o cálculo do CMV Real
         await pool.query("ALTER TABLE produtos ADD COLUMN IF NOT EXISTS custo DECIMAL(10,2) DEFAULT 0.00");
         
@@ -1874,6 +1875,7 @@ async function garantirEstruturaProdutos() {
     try {
         await pool.query("ALTER TABLE produtos ADD COLUMN IF NOT EXISTS is_combo BOOLEAN DEFAULT false").catch(()=>null);
         await pool.query("ALTER TABLE produtos ADD COLUMN IF NOT EXISTS combo_itens JSONB DEFAULT '[]'").catch(()=>null);
+        await pool.query("ALTER TABLE produtos ADD COLUMN IF NOT EXISTS minimos_grupos JSONB DEFAULT '{}'").catch(()=>null);
         await pool.query("SELECT setval(pg_get_serial_sequence('produtos', 'id'), COALESCE(MAX(id), 1), MAX(id) IS NOT NULL) FROM produtos;").catch(()=>null);
 
         // Converte automaticamente qualquer coluna antiga do tipo ARRAY para JSONB sem perder dados
@@ -1925,8 +1927,8 @@ app.post('/api/produtos', async (req, res) => {
                 nome, descricao, preco, emoji, categoria, grupos_ids, imagem_url, venda_por_peso, 
                 tag, tipo_promocao, valor_promocao, promo_dias, promo_inicio, promo_fim, promo_pdv, 
                 categorias_adicionais, controlar_estoque, mostrar_estoque, custo, insumos_json, 
-                limites_grupos, pontos_ganhos, pontos_resgate, resgate_dinheiro, is_combo, combo_itens
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) RETURNING *`, 
+                limites_grupos, pontos_ganhos, pontos_resgate, resgate_dinheiro, is_combo, combo_itens, minimos_grupos
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) RETURNING *`, 
             [
                 p.nome,
                 p.descricao || '',
@@ -1953,7 +1955,8 @@ app.post('/api/produtos', async (req, res) => {
                 parseInt(p.pontos_resgate) || 0,
                 Number(p.resgate_dinheiro) || 0,
                 Boolean(p.is_combo),
-                normalizarJsonArray(p.combo_itens)
+                normalizarJsonArray(p.combo_itens),
+                normalizarJsonObj(p.minimos_grupos)
             ]
         );
         if (Boolean(p.is_combo)) {
@@ -1979,9 +1982,9 @@ app.put('/api/produtos/:id', async (req, res) => {
                 promo_dias = $12, promo_inicio = $13, promo_fim = $14, promo_pdv = $15, categorias_adicionais = $16, 
                 controlar_estoque = $17, mostrar_estoque = $18, custo = $19, insumos_json = $20, 
                 limites_grupos = $21, pontos_ganhos = $22, pontos_resgate = $23, resgate_dinheiro = $24,
-                is_combo = $25, combo_itens = $26,
+                is_combo = $25, combo_itens = $26, minimos_grupos = $27,
                 estoque = CASE WHEN $17::boolean = false THEN NULL ELSE estoque END
-            WHERE id = $27 RETURNING *`, 
+            WHERE id = $28 RETURNING *`, 
             [
                 p.nome,
                 p.descricao || '',
@@ -2009,6 +2012,7 @@ app.put('/api/produtos/:id', async (req, res) => {
                 Number(p.resgate_dinheiro) || 0,
                 Boolean(p.is_combo),
                 normalizarJsonArray(p.combo_itens),
+                normalizarJsonObj(p.minimos_grupos),
                 req.params.id
             ]
         );
