@@ -353,7 +353,8 @@ pool.connect()
         // 🐛 CORREÇÃO BUG DO GRUPO: Garante que as colunas novas existam no banco de dados antigo sem perder os grupos atuais
         await pool.query("ALTER TABLE grupos_adicionais ADD COLUMN IF NOT EXISTS ativo BOOLEAN DEFAULT true");
         await pool.query("ALTER TABLE grupos_adicionais ADD COLUMN IF NOT EXISTS obrigatorio BOOLEAN DEFAULT false");
-        
+        await pool.query("ALTER TABLE grupos_adicionais ADD COLUMN IF NOT EXISTS tipo_grupo VARCHAR(30) DEFAULT 'complemento'");
+                
         // 📦 NOVO: Cria a tabela de Insumos e a coluna da Ficha Técnica nos Produtos
         await pool.query(`
             CREATE TABLE IF NOT EXISTS insumos (
@@ -2508,8 +2509,33 @@ app.put('/api/produtos/:id', async (req, res) => {
 app.delete('/api/produtos/:id', async (req, res) => { try { await pool.query('DELETE FROM produtos WHERE id = $1', [req.params.id]); res.json({ sucesso: true }); } catch (e) { res.status(500).json({erro:"Erro"}); }});
 app.put('/api/produtos/:id/status', async (req, res) => { try { await pool.query('UPDATE produtos SET ativo = $1 WHERE id = $2', [req.body.ativo, req.params.id]); res.json({ sucesso: true }); } catch (e) { res.status(500).json({erro:"Erro"}); }});
 app.get('/api/grupos', async (req, res) => { try { res.json((await pool.query('SELECT * FROM grupos_adicionais ORDER BY id DESC')).rows); } catch (e) { res.status(500).json({erro:"Erro"}); }});
-app.post('/api/grupos', async (req, res) => { try { res.json({ sucesso: true, grupo: (await pool.query('INSERT INTO grupos_adicionais (nome, limite, itens, obrigatorio) VALUES ($1, $2, $3, $4) RETURNING *', [req.body.nome, req.body.limite, req.body.itens ? JSON.stringify(req.body.itens) : '[]', req.body.obrigatorio || false])).rows[0] }); } catch (e) { res.status(500).json({erro:"Erro"}); }});
-app.put('/api/grupos/:id', async (req, res) => { try { res.json({ sucesso: true, grupo: (await pool.query('UPDATE grupos_adicionais SET nome = $1, limite = $2, itens = $3, obrigatorio = $4 WHERE id = $5 RETURNING *', [req.body.nome, req.body.limite, req.body.itens ? JSON.stringify(req.body.itens) : '[]', req.body.obrigatorio || false, req.params.id])).rows[0] }); } catch (e) { res.status(500).json({erro:"Erro"}); }});
+app.post('/api/grupos', async (req, res) => {
+    try {
+        const tiposValidos = ['complemento', 'sabor_incluso', 'tamanho'];
+        const tipoGrupo = tiposValidos.includes(req.body.tipo_grupo) ? req.body.tipo_grupo : 'complemento';
+        res.json({
+            sucesso: true,
+            grupo: (await pool.query(
+                'INSERT INTO grupos_adicionais (nome, limite, itens, obrigatorio, tipo_grupo) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+                [req.body.nome, req.body.limite, req.body.itens ? JSON.stringify(req.body.itens) : '[]', req.body.obrigatorio || false, tipoGrupo]
+            )).rows[0]
+        });
+    } catch (e) { res.status(500).json({ erro: "Erro" }); }
+});
+
+app.put('/api/grupos/:id', async (req, res) => {
+    try {
+        const tiposValidos = ['complemento', 'sabor_incluso', 'tamanho'];
+        const tipoGrupo = tiposValidos.includes(req.body.tipo_grupo) ? req.body.tipo_grupo : null;
+        res.json({
+            sucesso: true,
+            grupo: (await pool.query(
+                "UPDATE grupos_adicionais SET nome = $1, limite = $2, itens = $3, obrigatorio = $4, tipo_grupo = COALESCE($5, tipo_grupo, 'complemento') WHERE id = $6 RETURNING *",
+                [req.body.nome, req.body.limite, req.body.itens ? JSON.stringify(req.body.itens) : '[]', req.body.obrigatorio || false, tipoGrupo, req.params.id]
+            )).rows[0]
+        });
+    } catch (e) { res.status(500).json({ erro: "Erro" }); }
+});
 app.delete('/api/grupos/:id', async (req, res) => { try { await pool.query('DELETE FROM grupos_adicionais WHERE id = $1', [req.params.id]); res.json({ sucesso: true }); } catch (e) { res.status(500).json({erro:"Erro"}); }});
 app.put('/api/grupos/:id/status', async (req, res) => { try { await pool.query('UPDATE grupos_adicionais SET ativo = $1 WHERE id = $2', [req.body.ativo, req.params.id]); res.json({ sucesso: true }); } catch (e) { res.status(500).json({erro:"Erro"}); }});
 app.get('/api/categorias', async (req, res) => {
