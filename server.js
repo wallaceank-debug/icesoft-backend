@@ -2739,6 +2739,8 @@ app.post('/api/whatsapp/disparo-manual', verificarToken, async (req, res) => {
 // ==========================================
 // 🏦 MÓDULO FINANCEIRO: ROTAS DA API (AUTOMATIZADO - V0.2)
 // ==========================================
+// 🔒 Tranca geral: exige crachá válido em TODAS as rotas do módulo financeiro
+app.use('/api/financeiro', verificarToken);
 
 // 1. Resumo Inteligente (Cards do Dashboard Financeiro com Vendas Automáticas)
 app.get('/api/financeiro/resumo', verificarToken, async (req, res) => {
