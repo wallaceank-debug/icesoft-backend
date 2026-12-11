@@ -28,6 +28,10 @@ function verificarToken(req, res, next) {
     try {
         const tokenLimpo = token.split(' ')[1] || token;
         const decodificado = jwt.verify(tokenLimpo, SEGREDO_JWT);
+        // 🛡️ Impede que um crachá de cliente do Clube Icesoft acesse telas internas da loja
+        if (decodificado.tipo === 'cliente' || !decodificado.id) {
+            return res.status(403).json({ erro: "Acesso restrito à equipe da loja." });
+        }
         req.usuario = decodificado;
         next(); 
     } catch (e) {
@@ -83,6 +87,20 @@ function criarLimitador(maxTentativas, janelaMs, mensagemErro) {
 const limitadorLogin = criarLimitador(10, 15 * 60 * 1000, "Muitas tentativas de login. Aguarde 15 minutos e tente novamente.");
 const limitadorCodigo2FA = criarLimitador(5, 10 * 60 * 1000, "Muitas solicitações de código. Aguarde alguns minutos.");
 const limitadorLoginCliente = criarLimitador(10, 10 * 60 * 1000, "Muitas tentativas. Aguarde alguns minutos e tente novamente.");
+
+// 🛡️ Confere se quem está pedindo os dados do cliente é o próprio titular (logado via 2FA) ou o admin
+function verificarTokenCliente(req, telAlvoLimpo) {
+    const auth = req.headers['authorization'];
+    if (!auth || !telAlvoLimpo) return false;
+    try {
+        const tokenLimpo = auth.split(' ')[1] || auth;
+        const dec = jwt.verify(tokenLimpo, SEGREDO_JWT);
+        if (dec.cargo === 'admin') return true;
+        return dec.tipo === 'cliente' && dec.telefone === telAlvoLimpo;
+    } catch (e) {
+        return false;
+    }
+}
 // --- FIM DA BLINDAGEM DE SEGURANÇA ---
 
 const app = express();
@@ -486,28 +504,52 @@ app.post('/api/cupons/validar', async (req, res) => {
 });
 
 // ==========================================
-// ROTA PÚBLICA SEGURA PARA O CRM DO CARDÁPIO DIGITAL
+// 🔒 HISTÓRICO DO CLIENTE BLINDADO (LGPD)
 // ==========================================
 app.get('/api/vendas/cliente/:telefone', async (req, res) => {
     try {
         const telLimpo = String(req.params.telefone || '').replace(/\D/g, '').replace(/^55(?=\d{10,11}$)/, '');
-        const result = await pool.query(
-            `SELECT * FROM vendas 
+        if (!telLimpo) return res.json([]);
+
+        const autenticado = verificarTokenCliente(req, telLimpo);
+
+        if (autenticado) {
+            // Cliente autenticado via WhatsApp 2FA: libera dados próprios (sem expor custo_real da loja)
+            const result = await pool.query(
+                `SELECT id, numero_diario, data_hora, status, valor_total, forma_pagamento, itens,
+                        cliente_nome, cliente_telefone, cliente_endereco, cupom_usado, observacoes,
+                        (COALESCE(observacoes, '') ILIKE '%FIDELIDADE_VIP%') AS usou_fidelidade
+                 FROM vendas 
+                 WHERE regexp_replace(regexp_replace(COALESCE(cliente_telefone, ''), '\\D', '', 'g'), '^55(?=\\d{10,11}$)', '') = $1 
+                 ORDER BY id DESC`, 
+                [telLimpo]
+            );
+            return res.json(result.rows);
+        }
+
+        // Visitante sem login 2FA: devolve APENAS status e dados anônimos p/ rastreio e barrinha de fidelidade
+        const resultPublico = await pool.query(
+            `SELECT id, numero_diario, data_hora, status, valor_total, cupom_usado,
+                    (COALESCE(observacoes, '') ILIKE '%FIDELIDADE_VIP%') AS usou_fidelidade
+             FROM vendas 
              WHERE regexp_replace(regexp_replace(COALESCE(cliente_telefone, ''), '\\D', '', 'g'), '^55(?=\\d{10,11}$)', '') = $1 
              ORDER BY id DESC`, 
             [telLimpo]
         );
-        res.json(result.rows);
+        res.json(resultPublico.rows);
     } catch (e) {
         res.status(500).json({ erro: "Erro ao buscar histórico do cliente" });
     }
 });
 
-// 🔄 ROTA DE SINCRONIZAÇÃO EM TEMPO REAL DOS PONTOS DE TROCA DO CLIENTE
+// 🔄 ROTA DE SINCRONIZAÇÃO EM TEMPO REAL DOS PONTOS DE TROCA DO CLIENTE (EXIGE LOGIN 2FA)
 app.get('/api/clientes/saldo/:telefone', async (req, res) => {
     try {
         const telLimpo = String(req.params.telefone || '').replace(/\D/g, '').replace(/^55(?=\d{10,11}$)/, '');
         if (!telLimpo) return res.json({ pontos_acumulados: 0 });
+        if (!verificarTokenCliente(req, telLimpo)) {
+            return res.status(401).json({ erro: "Sessão expirada. Faça login novamente no Clube Icesoft." });
+        }
 
         const queryPontos = `
             SELECT COALESCE(SUM(
@@ -659,7 +701,14 @@ app.post('/api/clientes/login', limitadorLoginCliente, async (req, res) => {
             dadosAuth.expira = Math.min(dadosAuth.expira, Date.now() + 2 * 60 * 1000);
         }
 
-        res.json({ sucesso: true, cliente });
+        // 🔐 Gera o crachá pessoal do cliente (válido por 30 dias)
+        const tokenCliente = jwt.sign(
+            { tipo: 'cliente', telefone: telChave },
+            SEGREDO_JWT,
+            { expiresIn: '30d' }
+        );
+
+        res.json({ sucesso: true, cliente, token_cliente: tokenCliente });
     } catch (e) {
         console.error("Erro no login do cliente (Clube Icesoft):", e);
         res.status(500).json({ erro: "Erro interno no servidor." });
@@ -3353,15 +3402,6 @@ app.delete('/api/financeiro/bancos/:id', async (req, res) => {
     }
 });
 
-// 10. Atualizar/Editar Conta Bancária (Nome e Saldo Inicial)
-app.put('/api/financeiro/bancos/:id', async (req, res) => {
-    try {
-        await pool.query('UPDATE fin_contas_bancarias SET nome = $1, saldo_inicial = $2 WHERE id = $3', [req.body.nome, req.body.saldo_inicial || 0, req.params.id]);
-        res.json({ sucesso: true });
-    } catch (e) {
-        res.status(500).json({ erro: "Erro ao atualizar banco" });
-    }
-});
 
 // 9. Dados para os Gráficos do Dashboard Financeiro
 app.get('/api/financeiro/graficos', verificarToken, async (req, res) => {
