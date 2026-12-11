@@ -104,13 +104,40 @@ function verificarTokenCliente(req, telAlvoLimpo) {
 // --- FIM DA BLINDAGEM DE SEGURANÇA ---
 
 const app = express();
+app.disable('x-powered-by');
+
+// 🛡️ Cabeçalhos básicos de proteção HTTP
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+});
+
+// 🔒 Lista oficial de domínios autorizados (Cardápio, Painel, Subdomínios e App Electron)
+function validarOrigemPermitida(origin, callback) {
+    // Permite webhooks (Mercado Pago / Evolution) e o mini app Electron (sem Origin ou file://)
+    if (!origin || origin === 'null' || origin.startsWith('file://')) {
+        return callback(null, true);
+    }
+    try {
+        const host = new URL(origin).hostname.toLowerCase();
+        const permitido =
+            host === 'icesoftsorvetes.com.br' || host.endsWith('.icesoftsorvetes.com.br') ||
+            host === 'convertmenu.com.br' || host.endsWith('.convertmenu.com.br') ||
+            host === 'localhost' || host === '127.0.0.1';
+        if (permitido) return callback(null, true);
+    } catch (e) {}
+    return callback(new Error('Origem bloqueada pela política de segurança da Icesoft.'));
+}
+
 // 1. Cria o servidor HTTP do Node encapsulando o Express
 const server = http.createServer(app);
 
 // 2. Acopla o Socket.IO ao servidor HTTP
 const io = new Server(server, {
     cors: {
-        origin: '*', // Permite que qualquer app (como nosso Electron) se conecte
+        origin: validarOrigemPermitida,
         methods: ['GET', 'POST']
     }
 });
@@ -140,7 +167,7 @@ io.on('connection', (socket) => {
 });
 
 app.use(cors({
-    origin: '*', 
+    origin: validarOrigemPermitida,
     methods: ['GET', 'POST', 'PUT', 'DELETE'],
     allowedHeaders: ['Content-Type', 'Authorization']
 }));
@@ -715,22 +742,291 @@ app.post('/api/clientes/login', limitadorLoginCliente, async (req, res) => {
     }
 });
 
+function ehEquipeLoja(req) {
+    const auth = req.headers['authorization'];
+    if (!auth) return false;
+    try {
+        const tokenLimpo = auth.split(' ')[1] || auth;
+        const dec = jwt.verify(tokenLimpo, SEGREDO_JWT);
+        return Boolean(dec && dec.id && dec.tipo !== 'cliente');
+    } catch (e) {
+        return false;
+    }
+}
+
+function isPromocaoAtivaServidor(p) {
+    if (!p || !p.tipo_promocao || p.tipo_promocao === 'nenhuma' || !(Number(p.valor_promocao) > 0)) return false;
+    if ((!p.promo_dias || p.promo_dias === '') && (!p.promo_inicio || p.promo_inicio === '')) return true;
+
+    const agoraSP = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo' }));
+    const diaAtual = String(agoraSP.getDay());
+    const horaAtualStr = `${String(agoraSP.getHours()).padStart(2, '0')}:${String(agoraSP.getMinutes()).padStart(2, '0')}`;
+
+    if (p.promo_dias && String(p.promo_dias).trim() !== '' && !String(p.promo_dias).includes(diaAtual)) return false;
+    if (p.promo_inicio && p.promo_fim && p.promo_inicio !== '' && p.promo_fim !== '') {
+        if (horaAtualStr < p.promo_inicio || horaAtualStr > p.promo_fim) return false;
+    }
+    return true;
+}
+
 app.post('/api/vendas', async (req, res) => { 
     try { 
-        const { produto_nome, valor_total, total, forma_pagamento, itens, status, cliente_nome, cliente_telefone, cliente_endereco, origem, observacoes, transacao_id, taxa_entrega, desconto, cupom_usado, pagamentos_detalhes } = req.body;
-        let valorFinal = valor_total || total || 0;
-        const origemFinal = origem || 'Balcão';
-        
+        let { produto_nome, valor_total, total, forma_pagamento, itens, status, cliente_nome, cliente_telefone, cliente_endereco, origem, observacoes, transacao_id, taxa_entrega, desconto, cupom_usado, pagamentos_detalhes, bairro_entrega, cidade_entrega } = req.body;
+        let valorFinal = Number(valor_total || total || 0);
+        let origemFinal = origem || 'Balcão';
         let taxaCalculada = Number(taxa_entrega) || 0;
         let itensParsed = typeof itens === 'string' ? JSON.parse(itens) : (itens || []);
-        
-        // 🚀 PROMOÇÃO: Frete Grátis Porto Real
-        if (cliente_endereco && cliente_endereco.toLowerCase().includes('porto real')) {
-            let subtotalReal = itensParsed.reduce((soma, item) => soma + (Number(item.preco) * (Number(item.quantidade) || 1)), 0);
-            
-            if (subtotalReal >= 45.00) {
-                valorFinal = valorFinal - taxaCalculada; 
-                taxaCalculada = 0; // Garante que o banco registre a taxa zerada
+
+        const vendaInternaEquipe = ehEquipeLoja(req);
+
+        if (!vendaInternaEquipe) {
+            // 🛡️ AUDITORIA ANTIFRAUDE PARA PEDIDOS DO CARDÁPIO ONLINE
+            if (!Array.isArray(itensParsed) || itensParsed.length === 0) {
+                return res.status(400).json({ erro: "Seu carrinho está vazio." });
+            }
+
+            // 1. Trava status e origem permitidos para pedidos online
+            status = (status === 'Aguardando Pagamento') ? 'Aguardando Pagamento' : 'Pendente Delivery';
+            origemFinal = (origemFinal === 'Balcão (App)') ? 'Balcão (App)' : 'Delivery';
+
+            // 2. Carrega tabela oficial de preços, grupos, bairros e configurações
+            const [resProds, resGrupos, resConfs, resBairros] = await Promise.all([
+                pool.query("SELECT * FROM produtos"),
+                pool.query("SELECT id, itens FROM grupos_adicionais"),
+                pool.query("SELECT chave, valor FROM configuracoes WHERE chave IN ('cupons_delivery','upsell_desconto','carrossel_upsell','fidelidade_meta','fidelidade_min_ponto','fidelidade_min_resgate','fidelidade_tipo','fidelidade_valor')"),
+                pool.query("SELECT nome, cidade, taxa FROM bairros")
+            ]);
+
+            const prodsDB = resProds.rows;
+            const gruposDB = resGrupos.rows;
+            const bairrosDB = resBairros.rows;
+            const confMap = {};
+            resConfs.rows.forEach(r => { confMap[r.chave] = r.valor; });
+
+            let idsUpsell = [];
+            try { idsUpsell = JSON.parse(confMap.carrossel_upsell || '[]').map(Number); } catch (e) {}
+            const descUpsellPct = Number(confMap.upsell_desconto) || 0;
+
+            const limparTxt = (t) => String(t || '').replace(/^delivery:\s*/i, '').replace(/^(🔥 oferta:|🎁 \[resgate\])\s*/gi, '').replace(/\\'/g, "'").trim().toLowerCase();
+
+            let subtotalOficial = 0;
+            let totalPontosUsadosValidacao = 0;
+
+            for (let item of itensParsed) {
+                const qtdItem = Math.max(1, parseInt(item.quantidade) || 1);
+                item.quantidade = qtdItem;
+
+                let prod = item.produtoId ? prodsDB.find(p => Number(p.id) === Number(item.produtoId)) : null;
+                if (!prod && item.nome) {
+                    const nomeSemAdic = limparTxt(String(item.nome).split('(')[0]);
+                    prod = prodsDB.find(p => limparTxt(p.nome) === nomeSemAdic);
+                }
+                if (!prod) {
+                    return res.status(400).json({ erro: "Um dos produtos do carrinho não está mais disponível." });
+                }
+
+                const ehResgate = Boolean(item.isResgate || Number(item.pontosUsados) > 0 || String(item.nome || '').includes('[RESGATE]'));
+                const ehUpsell = String(item.nome || '').includes('🔥 Oferta:');
+
+                let precoBaseOficial = Number(prod.preco) || 0;
+
+                if (ehResgate) {
+                    if (!(Number(prod.pontos_resgate) > 0)) {
+                        return res.status(400).json({ erro: `O produto "${prod.nome}" não está liberado para troca por pontos.` });
+                    }
+                    precoBaseOficial = Number(prod.resgate_dinheiro) || 0;
+                    item.pontosUsados = Number(prod.pontos_resgate) || 0;
+                    item.pontosGanhos = 0;
+                    totalPontosUsadosValidacao += item.pontosUsados * qtdItem;
+                } else if (ehUpsell && idsUpsell.includes(Number(prod.id)) && descUpsellPct > 0) {
+                    precoBaseOficial = Math.max(0, precoBaseOficial - (precoBaseOficial * (descUpsellPct / 100)));
+                    item.pontosUsados = 0;
+                    item.pontosGanhos = 0;
+                } else {
+                    if (isPromocaoAtivaServidor(prod)) {
+                        if (prod.tipo_promocao === 'porcentagem') precoBaseOficial -= precoBaseOficial * (Number(prod.valor_promocao) / 100);
+                        else if (prod.tipo_promocao === 'fixo') precoBaseOficial -= Number(prod.valor_promocao);
+                        if (precoBaseOficial < 0) precoBaseOficial = 0;
+                    }
+                    item.pontosUsados = 0;
+                    item.pontosGanhos = Number(prod.pontos_ganhos) || 0;
+                }
+
+                // Recalcula adicionais oficiais do item
+                let somaAdicOficial = 0;
+                if (Array.isArray(item.escolhas) && item.escolhas.length > 0) {
+                    for (let esc of item.escolhas) {
+                        const gId = esc.grupoId ? Number(esc.grupoId) : (esc.secaoId ? Number(String(esc.secaoId).split('_')[2]) : null);
+                        const grupo = gruposDB.find(g => Number(g.id) === gId);
+                        if (grupo) {
+                            let listaOpt = [];
+                            try { listaOpt = typeof grupo.itens === 'string' ? JSON.parse(grupo.itens) : (grupo.itens || []); } catch (e) {}
+                            const nomeEscLimpo = limparTxt(esc.nome);
+                            const opt = listaOpt.find(o => limparTxt(o.nome) === nomeEscLimpo);
+                            if (opt) {
+                                const temPromoOpt = opt.em_promocao === true && opt.preco_promocional !== undefined && opt.preco_promocional !== null && !isNaN(Number(opt.preco_promocional));
+                                const precoOpt = temPromoOpt ? Number(opt.preco_promocional) : (Number(opt.preco) || 0);
+                                const qtdOpt = Math.max(1, parseInt(esc.quantidade) || 1);
+                                somaAdicOficial += precoOpt * qtdOpt;
+                            }
+                        }
+                    }
+                }
+
+                let precoUnitOficial = Number((precoBaseOficial + somaAdicOficial).toFixed(2));
+                // Compatibilidade com "Peça de Novo" antigo (sem array de escolhas): nunca permite pagar menos que a base
+                if ((!Array.isArray(item.escolhas) || item.escolhas.length === 0) && String(item.nome || '').includes('(') && Number(item.preco) > precoUnitOficial) {
+                    precoUnitOficial = Number(Number(item.preco).toFixed(2));
+                }
+
+                item.preco = precoUnitOficial;
+                subtotalOficial += precoUnitOficial * qtdItem;
+            }
+
+            // 3. Se houve resgate de pontos do Clube, valida login 2FA e saldo real no banco
+            const telLimpoCheck = String(cliente_telefone || '').replace(/\D/g, '').replace(/^55(?=\d{10,11}$)/, '');
+            if (totalPontosUsadosValidacao > 0) {
+                if (!verificarTokenCliente(req, telLimpoCheck)) {
+                    return res.status(401).json({ erro: "Faça login no Clube Icesoft para usar seus pontos de troca." });
+                }
+                const calcSaldo = await pool.query(`
+                    SELECT COALESCE(SUM(
+                        CASE 
+                            WHEN COALESCE((item->>'pontosUsados')::int, 0) > 0 OR COALESCE(item->>'nome', '') ILIKE '%[RESGATE]%' 
+                            THEN -1 * COALESCE((item->>'pontosUsados')::int, 0) * COALESCE((item->>'quantidade')::int, 1)
+                            ELSE COALESCE(NULLIF((item->>'pontosGanhos')::int, 0), p.pontos_ganhos, 0) * COALESCE((item->>'quantidade')::int, 1)
+                        END
+                    ), 0) AS saldo_real
+                    FROM vendas v
+                    CROSS JOIN LATERAL jsonb_array_elements(
+                        CASE 
+                            WHEN jsonb_typeof(v.itens) = 'string' AND (v.itens#>>'{}') LIKE '[%' THEN (v.itens#>>'{}')::jsonb
+                            WHEN jsonb_typeof(v.itens) = 'array' THEN v.itens 
+                            ELSE '[]'::jsonb 
+                        END
+                    ) AS item
+                    LEFT JOIN produtos p ON p.id = CASE WHEN (item->>'produtoId') ~ '^[0-9]+$' THEN (item->>'produtoId')::int ELSE NULL END
+                    WHERE regexp_replace(regexp_replace(COALESCE(v.cliente_telefone, ''), '\\D', '', 'g'), '^55(?=\\d{10,11}$)', '') = $1
+                      AND v.status NOT ILIKE '%cancelad%'
+                      AND v.status != 'Aguardando Pagamento'
+                `, [telLimpoCheck]);
+                const saldoRealCli = Math.max(0, parseInt(calcSaldo.rows[0]?.saldo_real) || 0);
+                if (saldoRealCli < totalPontosUsadosValidacao) {
+                    return res.status(400).json({ erro: `Saldo insuficiente de pontos (você tem ${saldoRealCli} pts).` });
+                }
+            }
+
+            // 4. Recalcula taxa de entrega oficial pelo bairro cadastrado
+            if (origemFinal === 'Delivery' && (!cliente_endereco || !String(cliente_endereco).toLowerCase().includes('retirada'))) {
+                const bAlvo = String(bairro_entrega || '').trim().toLowerCase();
+                const cAlvo = String(cidade_entrega || '').trim().toLowerCase();
+                let bairroDB = bairrosDB.find(b =>
+                    String(b.nome || '').trim().toLowerCase() === bAlvo &&
+                    (!cAlvo || String(b.cidade || 'Quatis').trim().toLowerCase() === cAlvo)
+                );
+                if (!bairroDB && bAlvo) {
+                    bairroDB = bairrosDB.find(b => String(b.nome || '').trim().toLowerCase() === bAlvo);
+                }
+                if (bairroDB) {
+                    taxaCalculada = Number(bairroDB.taxa) || 0;
+                }
+                const ehPortoReal = cAlvo === 'porto real' || String(cliente_endereco || '').toLowerCase().includes('porto real');
+                if (ehPortoReal && subtotalOficial >= 45.00) {
+                    taxaCalculada = 0;
+                }
+            } else {
+                taxaCalculada = 0;
+            }
+
+            // 5. Recalcula desconto oficial (Cupom ou Prêmio Fidelidade)
+            let descontoOficial = 0;
+            let cupomOficial = null;
+
+            if (cupom_usado && String(cupom_usado).trim() !== '') {
+                const codUpper = String(cupom_usado).trim().toUpperCase();
+
+                if (codUpper === 'FIDELIDADE_VIP') {
+                    const metaFid = Number(confMap.fidelidade_meta) || 10;
+                    const minPontoFid = Number(confMap.fidelidade_min_ponto) || 0;
+                    const minResgateFid = Number(confMap.fidelidade_min_resgate) || 0;
+                    const tipoFid = confMap.fidelidade_tipo || 'fixo';
+                    const valFid = Number(confMap.fidelidade_valor) || 0;
+
+                    if (minResgateFid > 0 && subtotalOficial < minResgateFid) {
+                        return res.status(400).json({ erro: `Pedido mínimo de R$ ${minResgateFid.toFixed(2).replace('.', ',')} para resgatar o prêmio.` });
+                    }
+
+                    const histFid = await pool.query(`
+                        SELECT
+                            COUNT(CASE WHEN valor_total >= $2 THEN 1 END) AS qualificados,
+                            COUNT(CASE WHEN COALESCE(observacoes, '') ILIKE '%FIDELIDADE_VIP%' OR cupom_usado = 'FIDELIDADE_VIP' THEN 1 END) AS usados
+                        FROM vendas
+                        WHERE regexp_replace(regexp_replace(COALESCE(cliente_telefone, ''), '\\D', '', 'g'), '^55(?=\\d{10,11}$)', '') = $1
+                          AND status NOT ILIKE '%cancelad%'
+                          AND status != 'Aguardando Pagamento'
+                    `, [telLimpoCheck, minPontoFid]);
+
+                    const ganhos = Math.floor((parseInt(histFid.rows[0]?.qualificados) || 0) / metaFid);
+                    const usados = parseInt(histFid.rows[0]?.usados) || 0;
+                    if (ganhos - usados <= 0) {
+                        return res.status(400).json({ erro: "Você não possui prêmio de fidelidade disponível no momento." });
+                    }
+
+                    const ehPct = (tipoFid === 'Desconto em %' || tipoFid === 'porcentagem' || tipoFid === '%');
+                    descontoOficial = ehPct ? subtotalOficial * (valFid / 100) : valFid;
+                    cupomOficial = 'FIDELIDADE_VIP';
+                } else {
+                    let cuponsLista = [];
+                    try { cuponsLista = JSON.parse(confMap.cupons_delivery || '[]'); } catch (e) {}
+                    const cupomDB = cuponsLista.find(c => String(c.codigo || '').toUpperCase() === codUpper);
+                    if (!cupomDB) {
+                        return res.status(400).json({ erro: "Cupom inválido ou expirado." });
+                    }
+                    if (Number(cupomDB.minimo) > 0 && subtotalOficial < Number(cupomDB.minimo)) {
+                        return res.status(400).json({ erro: `Este cupom exige pedidos acima de R$ ${Number(cupomDB.minimo).toFixed(2).replace('.', ',')}.` });
+                    }
+                    if (cupomDB.validade) {
+                        const dataSP = new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+                        if (dataSP > cupomDB.validade) return res.status(400).json({ erro: "Este cupom já expirou!" });
+                    }
+                    if (Number(cupomDB.limite) > 0 && Number(cupomDB.usos_atuais || 0) >= Number(cupomDB.limite)) {
+                        return res.status(400).json({ erro: "Este cupom atingiu o limite máximo de usos." });
+                    }
+                    if (cupomDB.publico === 'unico') {
+                        const jaUsou = await pool.query(
+                            `SELECT id FROM vendas WHERE regexp_replace(regexp_replace(COALESCE(cliente_telefone, ''), '\\D', '', 'g'), '^55(?=\\d{10,11}$)', '') = $1 AND UPPER(cupom_usado) = $2 AND status NOT ILIKE '%cancelad%' LIMIT 1`,
+                            [telLimpoCheck, codUpper]
+                        );
+                        if (jaUsou.rows.length > 0) return res.status(400).json({ erro: "Você já utilizou este cupom!" });
+                    }
+                    const valCup = Number(cupomDB.valor) || 0;
+                    descontoOficial = cupomDB.tipo === 'porcentagem' ? subtotalOficial * (valCup / 100) : valCup;
+                    cupomOficial = cupomDB.codigo;
+                }
+            }
+
+            desconto = Number(Math.min(subtotalOficial, Math.max(0, descontoOficial)).toFixed(2));
+            cupom_usado = cupomOficial;
+            valorFinal = Number(Math.max(0, (subtotalOficial - desconto) + taxaCalculada).toFixed(2));
+
+            // Mantém pagamentos_detalhes coerente com o total oficial
+            if (pagamentos_detalhes && typeof pagamentos_detalhes === 'object' && !String(forma_pagamento || '').includes('+')) {
+                const fpLow = String(forma_pagamento || '').toLowerCase();
+                pagamentos_detalhes = {
+                    dinheiro: fpLow.includes('dinheiro') ? valorFinal : 0,
+                    pix: fpLow.includes('pix') ? valorFinal : 0,
+                    cartao: (fpLow.includes('cartão') || fpLow.includes('cartao')) ? valorFinal : 0,
+                    outros: (!fpLow.includes('dinheiro') && !fpLow.includes('pix') && !fpLow.includes('cartão') && !fpLow.includes('cartao')) ? valorFinal : 0
+                };
+            }
+        } else {
+            // 🚀 PROMOÇÃO: Frete Grátis Porto Real (mantido para pedidos lançados internamente pela equipe)
+            if (cliente_endereco && cliente_endereco.toLowerCase().includes('porto real')) {
+                let subtotalReal = itensParsed.reduce((soma, item) => soma + (Number(item.preco) * (Number(item.quantidade) || 1)), 0);
+                if (subtotalReal >= 45.00) {
+                    valorFinal = valorFinal - taxaCalculada; 
+                    taxaCalculada = 0;
+                }
             }
         }
         
@@ -2685,7 +2981,28 @@ app.post('/api/pagamento/pix', async (req, res) => {
     }
 });
 
-async function aprovarPedidoPixNoSistema(transacaoId, origemConfirmacao) {
+async function aprovarPedidoPixNoSistema(transacaoId, origemConfirmacao, valorPagoMP = null) {
+    // 🛡️ ANTIFRAUDE PIX: Confere se o valor realmente pago no Mercado Pago bate com o pedido oficial
+    if (valorPagoMP !== null) {
+        const checkVenda = await pool.query(
+            "SELECT id, valor_total, forma_pagamento, pagamentos_detalhes FROM vendas WHERE transacao_id = $1 LIMIT 1",
+            [transacaoId.toString()]
+        );
+        const vCheck = checkVenda.rows[0];
+        if (vCheck) {
+            let esperadoPix = Number(vCheck.valor_total) || 0;
+            const ehDividido = String(vCheck.forma_pagamento || '').includes('+');
+            if (ehDividido && vCheck.pagamentos_detalhes) {
+                const pd = typeof vCheck.pagamentos_detalhes === 'string' ? JSON.parse(vCheck.pagamentos_detalhes) : vCheck.pagamentos_detalhes;
+                if (Number(pd.pix) > 0) esperadoPix = Number(pd.pix);
+            }
+            if (Number(valorPagoMP) < (esperadoPix - 0.05)) {
+                console.error(`🚨 ALERTA ANTIFRAUDE PIX (${transacaoId}): Pago R$ ${valorPagoMP}, mas o pedido exige R$ ${esperadoPix}! Bloqueado.`);
+                return false;
+            }
+        }
+    }
+
     const resultado = await pool.query(
         "UPDATE vendas SET status = 'Pendente Delivery' WHERE transacao_id = $1 AND status NOT IN ('Pendente Delivery', 'A Preparar', 'Saiu p/ Entrega', 'Pronto para Retirada', 'Entregue', 'Concluída', 'Cancelado') RETURNING id, numero_diario, cliente_nome, cliente_telefone", 
         [transacaoId.toString()]
@@ -2758,7 +3075,7 @@ app.post('/api/pagamento/webhook', async (req, res) => {
             const mpToken = (await pool.query("SELECT valor FROM configuracoes WHERE chave = 'mp_access_token'")).rows[0]?.valor;
             const pgtoInfo = await (await fetch(`https://api.mercadopago.com/v1/payments/${pagamentoId}`, { headers: { 'Authorization': `Bearer ${mpToken}` } })).json();
             if (pgtoInfo.status === 'approved') {
-                await aprovarPedidoPixNoSistema(pagamentoId, 'Webhook');
+                await aprovarPedidoPixNoSistema(pagamentoId, 'Webhook', pgtoInfo.transaction_amount);
             }
         }
     } catch (e) {
@@ -2771,7 +3088,10 @@ app.get('/api/pagamento/pix/:id/status', async (req, res) => {
         const mpToken = (await pool.query("SELECT valor FROM configuracoes WHERE chave = 'mp_access_token'")).rows[0]?.valor;
         const pgtoInfo = await (await fetch(`https://api.mercadopago.com/v1/payments/${req.params.id}`, { headers: { 'Authorization': `Bearer ${mpToken}` } })).json();
         if (pgtoInfo.status === 'approved') {
-            await aprovarPedidoPixNoSistema(req.params.id, 'Tela do Cliente');
+            const aprovado = await aprovarPedidoPixNoSistema(req.params.id, 'Tela do Cliente', pgtoInfo.transaction_amount);
+            if (aprovado === false) {
+                return res.status(400).json({ pago: false, erro: "Valor do Pix diverge do pedido." });
+            }
             res.json({ pago: true });
         } else res.json({ pago: false });
     } catch (e) { res.status(500).json({ erro: "Erro" }); }
