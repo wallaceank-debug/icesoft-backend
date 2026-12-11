@@ -14,7 +14,11 @@ const sharp = require('sharp');
 
 // --- INÍCIO DA BLINDAGEM DE SEGURANÇA ---
 const jwt = require('jsonwebtoken'); 
-const SEGREDO_JWT = process.env.JWT_SECRET || 'chave_mestra_icesoft_segura';
+const SEGREDO_JWT = process.env.JWT_SECRET;
+if (!SEGREDO_JWT) {
+    console.error('❌ ERRO CRÍTICO: Variável JWT_SECRET não configurada no Easypanel!');
+    process.exit(1);
+}
 
 function verificarToken(req, res, next) {
     const token = req.headers['authorization'];
@@ -140,7 +144,6 @@ pool.connect()
             );
             
             CREATE TABLE IF NOT EXISTS usuarios (id SERIAL PRIMARY KEY, username VARCHAR(100) UNIQUE, senha VARCHAR(100), cargo VARCHAR(50) DEFAULT 'admin', email VARCHAR(255));
-            INSERT INTO usuarios (username, senha, email, cargo) VALUES ('admin', 'icesoft123', 'admin@icesoft.com', 'admin') ON CONFLICT (username) DO NOTHING;
             
             CREATE TABLE IF NOT EXISTS produtos (
                 id SERIAL PRIMARY KEY, nome VARCHAR(255), descricao TEXT, preco DECIMAL(10,2), emoji VARCHAR(50),
@@ -1147,8 +1150,11 @@ app.post('/api/login', async (req, res) => {
     } catch (e) { res.status(500).json({ erro: "Erro" }); }
 });
 
-app.put('/api/usuarios/:id', async (req, res) => {
+app.put('/api/usuarios/:id', verificarToken, async (req, res) => {
     try {
+        if (req.usuario.cargo !== 'admin' && Number(req.usuario.id) !== Number(req.params.id)) {
+            return res.status(403).json({ erro: "Sem permissão para alterar este usuário." });
+        }
         const { novo_username, novo_email, nova_senha } = req.body;
         const user = (await pool.query('SELECT * FROM usuarios WHERE id = $1', [req.params.id])).rows[0];
         if (!user) return res.status(404).json({ erro: "Não encontrado" });
@@ -2155,8 +2161,57 @@ app.put('/api/bairros/:id', async (req, res) => {
 });
 app.get('/api/loja/status', async (req, res) => { try { res.json({ status: (await pool.query("SELECT valor FROM configuracoes WHERE chave = 'status_delivery'")).rows[0]?.valor || 'aberto' }); } catch (e) { res.status(500).json({erro:"Erro"}); }});
 app.put('/api/loja/status', async (req, res) => { try { await pool.query("UPDATE configuracoes SET valor = $1 WHERE chave = 'status_delivery'", [req.body.status]); res.json({ sucesso: true }); } catch (e) { res.status(500).json({erro:"Erro"}); }});
-app.get('/api/configuracoes', async (req, res) => { try { const configs = {}; (await pool.query("SELECT * FROM configuracoes")).rows.forEach(r => configs[r.chave] = r.valor); res.json(configs); } catch (e) { res.status(500).json({erro:"Erro"}); }});
-app.put('/api/configuracoes', async (req, res) => { try { for (let chave of Object.keys(req.body)) { await pool.query(`INSERT INTO configuracoes (chave, valor) VALUES ($1, $2) ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor`, [chave, String(req.body[chave])]); } res.json({ sucesso: true }); } catch (e) { res.status(500).json({ erro: "Erro" }); } });
+// 🛡️ Chaves secretas que NUNCA podem sair ou ser alteradas pela rota pública
+const CHAVES_CONFIG_PRIVADAS = ['mp_access_token'];
+
+app.get('/api/configuracoes', async (req, res) => {
+    try {
+        const configs = {};
+        (await pool.query("SELECT * FROM configuracoes")).rows.forEach(r => {
+            if (!CHAVES_CONFIG_PRIVADAS.includes(r.chave)) {
+                configs[r.chave] = r.valor;
+            }
+        });
+        res.json(configs);
+    } catch (e) { res.status(500).json({ erro: "Erro" }); }
+});
+
+app.put('/api/configuracoes', async (req, res) => {
+    try {
+        for (let chave of Object.keys(req.body)) {
+            if (CHAVES_CONFIG_PRIVADAS.includes(chave)) continue;
+            await pool.query(
+                `INSERT INTO configuracoes (chave, valor) VALUES ($1, $2) ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor`,
+                [chave, String(req.body[chave])]
+            );
+        }
+        res.json({ sucesso: true });
+    } catch (e) { res.status(500).json({ erro: "Erro" }); }
+});
+
+// 🔒 Cofre Exclusivo do Mercado Pago (Exige Crachá de Login)
+app.get('/api/configuracoes/pagamentos', verificarToken, async (req, res) => {
+    try {
+        const r = await pool.query("SELECT valor FROM configuracoes WHERE chave = 'mp_access_token'");
+        const tokenAtual = r.rows[0]?.valor || '';
+        res.json({
+            configurado: tokenAtual.length > 0,
+            token_mascarado: tokenAtual ? `${tokenAtual.slice(0, 10)}...${tokenAtual.slice(-4)}` : ''
+        });
+    } catch (e) { res.status(500).json({ erro: "Erro ao consultar cofre" }); }
+});
+
+app.put('/api/configuracoes/pagamentos', verificarToken, async (req, res) => {
+    try {
+        const token = String(req.body.mp_access_token || '').trim();
+        if (!token) return res.status(400).json({ erro: "Token inválido." });
+        await pool.query(
+            `INSERT INTO configuracoes (chave, valor) VALUES ('mp_access_token', $1) ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor`,
+            [token]
+        );
+        res.json({ sucesso: true });
+    } catch (e) { res.status(500).json({ erro: "Erro ao salvar no cofre" }); }
+});
 
 app.get('/api/crm/clientes', verificarToken, async (req, res) => {
     try {
@@ -2288,23 +2343,40 @@ pool.query(`
     if ((await pool.query('SELECT * FROM integracoes_config')).rowCount === 0) await pool.query('INSERT INTO integracoes_config (zap_instancia) VALUES ($1)', ['IcesoftBot']);
 }).catch(console.error);
 
-app.get('/api/integracoes', async (req, res) => { try { res.json((await pool.query('SELECT * FROM integracoes_config LIMIT 1')).rows[0] || {}); } catch (e) { res.status(500).json({ erro: "Erro" }); } });
-app.put('/api/integracoes', async (req, res) => {
+const COLUNAS_INTEGRACOES_PERMITIDAS = [
+    'zap_url', 'zap_key', 'zap_instancia',
+    'msg_boas_vindas', 'msg_recebido', 'msg_aceito',
+    'msg_entrega', 'msg_concluido', 'msg_balcao', 'msg_retirada',
+    'rec_carrinho_ativo', 'rec_carrinho_cupom', 'msg_carrinho_abandonado'
+];
+
+app.get('/api/integracoes', verificarToken, async (req, res) => {
     try {
-        const dados = req.body;
-        if (!dados || Object.keys(dados).length === 0) return res.json({ sucesso: true }); 
-        if ((await pool.query('SELECT * FROM integracoes_config')).rowCount === 0) await pool.query('INSERT INTO integracoes_config (zap_instancia) VALUES ($1)', ['IcesoftBot']);
-        const chaves = Object.keys(dados);
-        let querySet = chaves.map((chave, index) => `${chave} = $${index + 1}`).join(', ');
-        await pool.query(`UPDATE integracoes_config SET ${querySet}`, Object.values(dados));
+        res.json((await pool.query('SELECT * FROM integracoes_config LIMIT 1')).rows[0] || {});
+    } catch (e) { res.status(500).json({ erro: "Erro" }); }
+});
+
+app.put('/api/integracoes', verificarToken, async (req, res) => {
+    try {
+        const dados = req.body || {};
+        const chavesSeguras = Object.keys(dados).filter(c => COLUNAS_INTEGRACOES_PERMITIDAS.includes(c));
+        if (chavesSeguras.length === 0) return res.json({ sucesso: true });
+
+        if ((await pool.query('SELECT * FROM integracoes_config')).rowCount === 0) {
+            await pool.query('INSERT INTO integracoes_config (zap_instancia) VALUES ($1)', ['IcesoftBot']);
+        }
+
+        const querySet = chavesSeguras.map((chave, index) => `${chave} = $${index + 1}`).join(', ');
+        const valores = chavesSeguras.map(chave => dados[chave]);
+        await pool.query(`UPDATE integracoes_config SET ${querySet}`, valores);
         res.json({ sucesso: true });
     } catch (e) { res.status(500).json({ erro: "Erro" }); }
 });
 
 // ==========================================
-// 🤖 ROTAS DE INTEGRAÇÃO DO WHATSAPP (CORRIGIDAS)
+// 🤖 ROTAS DE INTEGRAÇÃO DO WHATSAPP (BLINDADAS)
 // ==========================================
-app.get('/api/whatsapp/qrcode', async (req, res) => {
+app.get('/api/whatsapp/qrcode', verificarToken, async (req, res) => {
     try {
         const config = (await pool.query('SELECT * FROM integracoes_config LIMIT 1')).rows[0];
         if (!config || !config.zap_url || !config.zap_key || !config.zap_instancia) return res.status(400).json({ erro: "Configuração ausente" });
@@ -2631,7 +2703,7 @@ app.post('/api/whatsapp/webhook', async (req, res) => {
 // ==========================================
 // 🚀 ROTA: DISPARO MANUAL DE MARKETING (CRM)
 // ==========================================
-app.post('/api/whatsapp/disparo-manual', async (req, res) => {
+app.post('/api/whatsapp/disparo-manual', verificarToken, async (req, res) => {
     try {
         const { telefone, mensagem } = req.body;
         if (!telefone || !mensagem) return res.status(400).json({ erro: "Telefone e mensagem são obrigatórios." });
@@ -3835,7 +3907,7 @@ app.post('/api/financeiro/virada-ano', async (req, res) => {
 // ==========================================
 
 // 1. Salvar o registro de um disparo feito para não repetir depois
-app.post('/api/marketing/registro', async (req, res) => {
+app.post('/api/marketing/registro', verificarToken, async (req, res) => {
     try {
         const { telefone, nome, campanha } = req.body;
         const telLimpo = String(telefone).replace(/\D/g, '');
@@ -3850,7 +3922,7 @@ app.post('/api/marketing/registro', async (req, res) => {
 });
 
 // 2. Rastrear o Lucro (ROI) e o Histórico de Disparos
-app.get('/api/marketing/dashboard', async (req, res) => {
+app.get('/api/marketing/dashboard', verificarToken, async (req, res) => {
     try {
         // A) Pega todos os envios feitos e o tempo passado
         const enviosQuery = await pool.query("SELECT * FROM marketing_envios ORDER BY data_envio DESC");
