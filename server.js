@@ -11,6 +11,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const sharp = require('sharp'); 
+const crypto = require('crypto');
 
 // --- INÍCIO DA BLINDAGEM DE SEGURANÇA ---
 const jwt = require('jsonwebtoken'); 
@@ -33,6 +34,55 @@ function verificarToken(req, res, next) {
         res.status(401).json({ erro: "Crachá falso ou vencido!" });
     }
 }
+
+// 🔒 Deixa o Cardápio Digital ler (GET), mas exige crachá para criar, editar ou apagar
+function protegerEscrita(req, res, next) {
+    if (req.method === 'GET' || req.method === 'OPTIONS') return next();
+    return verificarToken(req, res, next);
+}
+
+// 🔐 Criptografia nativa de senhas (scrypt)
+function gerarHashSenha(senhaPura) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = crypto.scryptSync(String(senhaPura), salt, 64).toString('hex');
+    return `scrypt:${salt}:${hash}`;
+}
+
+function verificarSenhaHash(senhaDigitada, senhaSalva) {
+    if (!senhaSalva || !String(senhaSalva).startsWith('scrypt:')) return false;
+    const partes = String(senhaSalva).split(':');
+    if (partes.length !== 3) return false;
+    const [, salt, hashOriginal] = partes;
+    const hashCalculado = crypto.scryptSync(String(senhaDigitada), salt, 64);
+    const bufferOriginal = Buffer.from(hashOriginal, 'hex');
+    if (hashCalculado.length !== bufferOriginal.length) return false;
+    return crypto.timingSafeEqual(hashCalculado, bufferOriginal);
+}
+
+// 🛡️ Limitador de tentativas por IP (bloqueia robôs de força bruta e spam)
+function criarLimitador(maxTentativas, janelaMs, mensagemErro) {
+    const registros = new Map();
+    return (req, res, next) => {
+        const ip = (req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.ip || 'desconhecido';
+        const agora = Date.now();
+        const atual = registros.get(ip);
+
+        if (!atual || agora > atual.expira) {
+            if (registros.size > 5000) registros.clear();
+            registros.set(ip, { contagem: 1, expira: agora + janelaMs });
+            return next();
+        }
+        if (atual.contagem >= maxTentativas) {
+            return res.status(429).json({ erro: mensagemErro });
+        }
+        atual.contagem++;
+        next();
+    };
+}
+
+const limitadorLogin = criarLimitador(10, 15 * 60 * 1000, "Muitas tentativas de login. Aguarde 15 minutos e tente novamente.");
+const limitadorCodigo2FA = criarLimitador(5, 10 * 60 * 1000, "Muitas solicitações de código. Aguarde alguns minutos.");
+const limitadorLoginCliente = criarLimitador(10, 10 * 60 * 1000, "Muitas tentativas. Aguarde alguns minutos e tente novamente.");
 // --- FIM DA BLINDAGEM DE SEGURANÇA ---
 
 const app = express();
@@ -77,8 +127,27 @@ app.use(cors({
     allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use(express.json({ limit: '15mb' }));
+app.use(express.urlencoded({ limit: '15mb', extended: true }));
+
+// 🔒 TRANCAS GERAIS DA OPERAÇÃO INTERNA DA LOJA
+app.use('/api/relatorios', verificarToken);
+app.use('/api/caixa', verificarToken);
+app.use('/api/mesas', verificarToken);
+app.use('/api/insumos', verificarToken);
+app.use('/api/imprimir', verificarToken);
+
+// 🔒 Cardápio pode ler (GET), mas só quem está logado altera/cria/apaga
+app.use('/api/produtos', protegerEscrita);
+app.use('/api/grupos', protegerEscrita);
+app.use('/api/categorias', protegerEscrita);
+app.use('/api/cidades', protegerEscrita);
+app.use('/api/bairros', protegerEscrita);
+app.use('/api/loja/status', protegerEscrita);
+app.use('/api/vendas', (req, res, next) => {
+    if (req.method === 'PUT' || req.method === 'DELETE') return verificarToken(req, res, next);
+    return next();
+});
 
 // 🩺 ROTA DE SAÚDE (HEALTH CHECK) PARA O EASYPANEL NÃO MATAR O SERVIDOR
 app.get('/', (req, res) => {
@@ -89,9 +158,24 @@ const pastaUploads = path.join(__dirname, 'uploads');
 app.use('/uploads', express.static(pastaUploads));
 
 const storage = multer.memoryStorage(); 
-const upload = multer({ storage: storage });
+const upload = multer({
+    storage: storage,
+    limits: { fileSize: 10 * 1024 * 1024 }, // Máximo de 10MB por foto
+    fileFilter: (req, file, cb) => {
+        if (file.mimetype && file.mimetype.startsWith('image/')) {
+            cb(null, true);
+        } else {
+            cb(new Error('Apenas arquivos de imagem são permitidos.'));
+        }
+    }
+});
 
-app.post('/api/upload', upload.single('imagem'), async (req, res) => {
+app.post('/api/upload', verificarToken, (req, res, next) => {
+    upload.single('imagem')(req, res, (err) => {
+        if (err) return res.status(400).json({ sucesso: false, erro: err.message || "Arquivo inválido." });
+        next();
+    });
+}, async (req, res) => {
     try {
         if (!req.file) return res.status(400).json({ sucesso: false, erro: "Nenhuma imagem foi enviada." });
 
@@ -204,6 +288,7 @@ pool.connect()
     })
     .then(async () => {
         // 🛡️ Segurança: Atualiza as tabelas antigas para garantir que os campos existam
+        await pool.query("ALTER TABLE usuarios ALTER COLUMN senha TYPE TEXT"); // 🔐 Espaço para senha criptografada
         await pool.query("ALTER TABLE vendas ALTER COLUMN status TYPE TEXT"); // 👇 NOVO: Remove o limite de 20 letras do status para o Robô do Pix conseguir escrever
         await pool.query("ALTER TABLE mesas_ativas ALTER COLUMN numero TYPE TEXT"); // 👇 NOVO: Remove o limite de 10 letras para suportar nomes compridos de clientes nas comandas
         await pool.query("ALTER TABLE categorias ADD COLUMN IF NOT EXISTS dias_semana VARCHAR(50) DEFAULT ''");
@@ -467,10 +552,21 @@ app.get('/api/clientes/saldo/:telefone', async (req, res) => {
 // ==========================================
 const codigosAutenticacao = new Map(); // 🧠 Memória temporária para os códigos de WhatsApp
 
-app.post('/api/clientes/solicitar-codigo', async (req, res) => {
+app.post('/api/clientes/solicitar-codigo', limitadorCodigo2FA, async (req, res) => {
     try {
         const { telefone } = req.body;
         if (!telefone) return res.status(400).json({ erro: "Telefone obrigatório." });
+
+        const telChave = String(telefone).replace(/\D/g, '').replace(/^55(?=\d{10,11}$)/, '');
+        if (telChave.length < 10 || telChave.length > 11) {
+            return res.status(400).json({ erro: "Número de WhatsApp inválido." });
+        }
+
+        // 🛡️ Trava de 60 segundos por número para ninguém bombardear um cliente
+        const anterior = codigosAutenticacao.get(telChave);
+        if (anterior && (Date.now() - anterior.enviadoEm) < 60 * 1000) {
+            return res.status(429).json({ erro: "Código já enviado! Aguarde 1 minuto antes de pedir outro." });
+        }
 
         const configQuery = await pool.query('SELECT * FROM integracoes_config LIMIT 1');
         const config = configQuery.rows[0];
@@ -479,15 +575,20 @@ app.post('/api/clientes/solicitar-codigo', async (req, res) => {
             return res.status(400).json({ erro: "WhatsApp da loja não está configurado para enviar códigos." });
         }
 
-        // Gera código de 6 dígitos
-        const codigo = Math.floor(100000 + Math.random() * 900000).toString();
+        // Gera código aleatório de 6 dígitos com segurança criptográfica
+        const codigo = crypto.randomInt(100000, 1000000).toString();
         
-        // Salva na memória por 10 minutos
-        codigosAutenticacao.set(telefone, { codigo, expira: Date.now() + 10 * 60 * 1000 });
+        // Salva na memória por 10 minutos com contador de tentativas
+        codigosAutenticacao.set(telChave, {
+            codigo,
+            expira: Date.now() + 10 * 60 * 1000,
+            enviadoEm: Date.now(),
+            tentativas: 0
+        });
 
         // Prepara e envia a mensagem
         const texto = `*Icesoft Sorvetes*\n\n🔒 Seu código de acesso ao Clube Fidelidade é: *${codigo}*\n\n_Válido por 10 minutos. Não compartilhe com ninguém._`;
-        const telefoneLimpo = "55" + telefone.replace(/\D/g, '');
+        const telefoneLimpo = "55" + telChave;
         const urlZap = config.zap_url.trim().replace(/\/$/, "");
         const instanciaURL = encodeURIComponent(config.zap_instancia.trim());
 
@@ -506,21 +607,27 @@ app.post('/api/clientes/solicitar-codigo', async (req, res) => {
     }
 });
 
-app.post('/api/clientes/login', async (req, res) => {
+app.post('/api/clientes/login', limitadorLoginCliente, async (req, res) => {
     try {
         const { telefone, nome, codigo } = req.body;
         if (!telefone) return res.status(400).json({ erro: "Telefone obrigatório." });
 
-        // 🔐 VERIFICAÇÃO 2FA (Segurança Máxima)
+        // 🔐 VERIFICAÇÃO 2FA (Com trava de 5 chutes errados)
         if (!codigo) return res.status(400).json({ erro: "Código de segurança obrigatório." });
-        
-        const dadosAuth = codigosAutenticacao.get(telefone);
+
+        const telChave = String(telefone).replace(/\D/g, '').replace(/^55(?=\d{10,11}$)/, '');
+        const dadosAuth = codigosAutenticacao.get(telChave);
         if (!dadosAuth) return res.status(400).json({ erro: "Nenhum código solicitado ou código expirado." });
         if (dadosAuth.expira < Date.now()) {
-            codigosAutenticacao.delete(telefone);
+            codigosAutenticacao.delete(telChave);
             return res.status(400).json({ erro: "Código expirado. Solicite novamente no cardápio." });
         }
-        if (dadosAuth.codigo !== codigo.trim()) {
+        if (dadosAuth.codigo !== String(codigo).trim()) {
+            dadosAuth.tentativas = (dadosAuth.tentativas || 0) + 1;
+            if (dadosAuth.tentativas >= 5) {
+                codigosAutenticacao.delete(telChave);
+                return res.status(400).json({ erro: "Muitas tentativas erradas. Solicite um novo código." });
+            }
             return res.status(400).json({ erro: "Código inválido. Verifique o número enviado no WhatsApp." });
         }
 
@@ -545,8 +652,12 @@ app.post('/api/clientes/login', async (req, res) => {
             cliente = (await pool.query('UPDATE clientes SET nome = $1 WHERE telefone = $2 RETURNING *', [nome, telefone])).rows[0];
         }
         
-        // (Opcional) Podemos deletar o código após o sucesso, mas mantemos para a segunda chamada (quando pede o nome do VIP) não quebrar.
-        // codigosAutenticacao.delete(telefone); 
+        // Apaga o código assim que o acesso termina (só segura 2 min se for cliente novo ainda digitando o nome)
+        if (cliente.nome !== 'Cliente VIP' || (nome && nome.trim() !== '')) {
+            codigosAutenticacao.delete(telChave);
+        } else {
+            dadosAuth.expira = Math.min(dadosAuth.expira, Date.now() + 2 * 60 * 1000);
+        }
 
         res.json({ sucesso: true, cliente });
     } catch (e) {
@@ -1136,12 +1247,33 @@ app.put('/api/vendas/:id/pagamento', async (req, res) => {
     }
 });
 
-app.post('/api/login', async (req, res) => {
+app.post('/api/login', limitadorLogin, async (req, res) => {
     try {
-        const resultado = await pool.query('SELECT * FROM usuarios WHERE (username = $1 OR email = $1) AND senha = $2', [req.body.username, req.body.senha]);
-        if (resultado.rows.length > 0) {
-            const usuario = resultado.rows[0];
-            // Gera o crachá oficial de 8 horas
+        const username = String(req.body.username || '').trim();
+        const senhaDigitada = String(req.body.senha || '');
+        if (!username || !senhaDigitada) {
+            return res.status(400).json({ sucesso: false, erro: "Preencha usuário e senha." });
+        }
+
+        const resultado = await pool.query('SELECT * FROM usuarios WHERE username = $1 OR email = $1 LIMIT 1', [username]);
+        if (resultado.rows.length === 0) {
+            return res.status(401).json({ sucesso: false, erro: "Incorreto" });
+        }
+
+        const usuario = resultado.rows[0];
+        let senhaValida = false;
+
+        if (String(usuario.senha || '').startsWith('scrypt:')) {
+            senhaValida = verificarSenhaHash(senhaDigitada, usuario.senha);
+        } else if (usuario.senha === senhaDigitada) {
+            // 🔐 Migração automática: converte a senha antiga em texto puro para hash criptografado
+            senhaValida = true;
+            const senhaCripto = gerarHashSenha(senhaDigitada);
+            await pool.query('UPDATE usuarios SET senha = $1 WHERE id = $2', [senhaCripto, usuario.id]);
+            console.log(`🔐 Senha do usuário '${usuario.username}' criptografada automaticamente!`);
+        }
+
+        if (senhaValida) {
             const tokenReal = jwt.sign({ id: usuario.id, cargo: usuario.cargo }, SEGREDO_JWT, { expiresIn: '8h' });
             res.json({ sucesso: true, token: tokenReal, cargo: usuario.cargo, usuario_id: usuario.id });
         } else {
@@ -1158,7 +1290,8 @@ app.put('/api/usuarios/:id', verificarToken, async (req, res) => {
         const { novo_username, novo_email, nova_senha } = req.body;
         const user = (await pool.query('SELECT * FROM usuarios WHERE id = $1', [req.params.id])).rows[0];
         if (!user) return res.status(404).json({ erro: "Não encontrado" });
-        await pool.query('UPDATE usuarios SET username = $1, email = $2, senha = $3 WHERE id = $4', [novo_username || user.username, novo_email || user.email, nova_senha || user.senha, req.params.id]);
+        const senhaFinal = nova_senha ? gerarHashSenha(nova_senha) : user.senha;
+        await pool.query('UPDATE usuarios SET username = $1, email = $2, senha = $3 WHERE id = $4', [novo_username || user.username, novo_email || user.email, senhaFinal, req.params.id]);
         res.json({ sucesso: true });
     } catch (e) { res.status(500).json({ erro: "Erro" }); }
 });
@@ -1481,8 +1614,6 @@ app.post('/api/imprimir/comanda', async (req, res) => {
         res.status(500).json({ erro: "Erro ao enviar comando de impressão" }); 
     }
 });
-
-app.delete('/api/mesas/:id', async (req, res) => { try { await pool.query('DELETE FROM mesas_ativas WHERE id = $1', [req.params.id]); res.json({ sucesso: true }); } catch (e) { res.status(500).json({ erro: "Erro" }); } });
 
 app.put('/api/produtos/:id/estoque', async (req, res) => { 
     try { 
@@ -1971,7 +2102,7 @@ app.post('/api/produtos', async (req, res) => {
         res.json({ sucesso: true, produto: result.rows[0] });
     } catch (e) { 
         console.error("Erro ao criar produto:", e);
-        res.status(500).json({ erro: "Erro ao criar produto", detalhe: e.message }); 
+        res.status(500).json({ erro: "Erro ao criar produto" });
     } 
 });
 
@@ -2026,7 +2157,7 @@ app.put('/api/produtos/:id', async (req, res) => {
         res.json({ sucesso: true, produto: result.rows[0] });
     } catch (e) { 
         console.error("Erro ao atualizar produto:", e);
-        res.status(500).json({ erro: "Erro ao atualizar produto", detalhe: e.message }); 
+        res.status(500).json({ erro: "Erro ao atualizar produto" });
     } 
 });
 app.delete('/api/produtos/:id', async (req, res) => { try { await pool.query('DELETE FROM produtos WHERE id = $1', [req.params.id]); res.json({ sucesso: true }); } catch (e) { res.status(500).json({erro:"Erro"}); }});
