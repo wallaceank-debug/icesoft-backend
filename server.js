@@ -2176,7 +2176,7 @@ app.get('/api/configuracoes', async (req, res) => {
     } catch (e) { res.status(500).json({ erro: "Erro" }); }
 });
 
-app.put('/api/configuracoes', async (req, res) => {
+app.put('/api/configuracoes', verificarToken, async (req, res) => {
     try {
         for (let chave of Object.keys(req.body)) {
             if (CHAVES_CONFIG_PRIVADAS.includes(chave)) continue;
