@@ -200,7 +200,24 @@ app.get('/', (req, res) => {
 });
 
 const pastaUploads = path.join(__dirname, 'uploads');
-app.use('/uploads', express.static(pastaUploads));
+
+// 🚀 PERFORMANCE 2026: Entrega AVIF automaticamente para celulares compatíveis + Cache de 1 ano
+app.use('/uploads', (req, res, next) => {
+    res.setHeader('Vary', 'Accept');
+    if (req.method === 'GET' && req.path.endsWith('.webp') && (req.headers.accept || '').includes('image/avif')) {
+        const nomeSeguro = path.basename(req.path).replace(/\.webp$/i, '.avif');
+        const caminhoAvif = path.join(pastaUploads, nomeSeguro);
+        if (fs.existsSync(caminhoAvif)) {
+            res.setHeader('Content-Type', 'image/avif');
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+            return res.sendFile(caminhoAvif);
+        }
+    }
+    next();
+}, express.static(pastaUploads, {
+    maxAge: '365d',
+    immutable: true
+}));
 
 const storage = multer.memoryStorage(); 
 const upload = multer({
@@ -224,18 +241,24 @@ app.post('/api/upload', verificarToken, (req, res, next) => {
     try {
         if (!req.file) return res.status(400).json({ sucesso: false, erro: "Nenhuma imagem foi enviada." });
 
-        const nomeArquivo = Date.now() + '-' + Math.round(Math.random() * 1E9) + '.webp';
-        const caminhoFinal = path.join(pastaUploads, nomeArquivo);
+        const baseNome = Date.now() + '-' + Math.round(Math.random() * 1E9);
+        const nomeWebp = `${baseNome}.webp`;
+        const caminhoWebp = path.join(pastaUploads, nomeWebp);
+        const caminhoAvif = path.join(pastaUploads, `${baseNome}.avif`);
 
         if (!fs.existsSync(pastaUploads)){ fs.mkdirSync(pastaUploads, { recursive: true }); }
 
-        await sharp(req.file.buffer)
-            .rotate() 
-            .resize({ width: 600, height: 600, fit: 'inside', withoutEnlargement: true }) 
-            .webp({ quality: 80 }) 
-            .toFile(caminhoFinal); 
+        const imgBase = sharp(req.file.buffer)
+            .rotate()
+            .resize({ width: 800, height: 800, fit: 'inside', withoutEnlargement: true });
 
-        res.json({ sucesso: true, url: `/uploads/${nomeArquivo}` });
+        // Gera WebP (compatibilidade universal) + AVIF (ultra leve) em paralelo
+        await Promise.all([
+            imgBase.clone().webp({ quality: 78 }).toFile(caminhoWebp),
+            imgBase.clone().avif({ quality: 62, effort: 4 }).toFile(caminhoAvif).catch(() => null)
+        ]);
+
+        res.json({ sucesso: true, url: `/uploads/${nomeWebp}` });
     } catch (erro) { 
         res.status(500).json({ sucesso: false, erro: "Erro ao comprimir e salvar a imagem." }); 
     }
@@ -917,23 +940,30 @@ app.post('/api/vendas', async (req, res) => {
                 }
             }
 
-            // 4. Recalcula taxa de entrega oficial pelo bairro cadastrado
+            // 4. Recalcula taxa de entrega oficial (Quatis: sempre grátis | Porto Real: grátis >= R$ 45)
             if (origemFinal === 'Delivery' && (!cliente_endereco || !String(cliente_endereco).toLowerCase().includes('retirada'))) {
                 const bAlvo = String(bairro_entrega || '').trim().toLowerCase();
                 const cAlvo = String(cidade_entrega || '').trim().toLowerCase();
-                let bairroDB = bairrosDB.find(b =>
-                    String(b.nome || '').trim().toLowerCase() === bAlvo &&
-                    (!cAlvo || String(b.cidade || 'Quatis').trim().toLowerCase() === cAlvo)
-                );
-                if (!bairroDB && bAlvo) {
-                    bairroDB = bairrosDB.find(b => String(b.nome || '').trim().toLowerCase() === bAlvo);
-                }
-                if (bairroDB) {
-                    taxaCalculada = Number(bairroDB.taxa) || 0;
-                }
-                const ehPortoReal = cAlvo === 'porto real' || String(cliente_endereco || '').toLowerCase().includes('porto real');
-                if (ehPortoReal && subtotalOficial >= 45.00) {
+                const endLower = String(cliente_endereco || '').toLowerCase();
+                const ehPortoReal = cAlvo === 'porto real' || endLower.includes('porto real');
+                const ehQuatis = cAlvo === 'quatis' || (!ehPortoReal && endLower.includes('quatis'));
+
+                if (ehQuatis) {
                     taxaCalculada = 0;
+                } else {
+                    let bairroDB = bairrosDB.find(b =>
+                        String(b.nome || '').trim().toLowerCase() === bAlvo &&
+                        (!cAlvo || String(b.cidade || 'Quatis').trim().toLowerCase() === cAlvo)
+                    );
+                    if (!bairroDB && bAlvo) {
+                        bairroDB = bairrosDB.find(b => String(b.nome || '').trim().toLowerCase() === bAlvo);
+                    }
+                    if (bairroDB) {
+                        taxaCalculada = Number(bairroDB.taxa) || 0;
+                    }
+                    if (ehPortoReal && subtotalOficial >= 45.00) {
+                        taxaCalculada = 0;
+                    }
                 }
             } else {
                 taxaCalculada = 0;
@@ -1243,14 +1273,17 @@ app.post('/api/vendas', async (req, res) => {
                             let pontosAtuais = pontosTotais % metaFidelidade;
                             if (pontosAtuais === 0 && pontosTotais > 0) pontosAtuais = metaFidelidade;
                             
-                            let bolinhasVerdes = '🟢'.repeat(pontosAtuais);
-                            let bolinhasVermelhas = '🔴'.repeat(metaFidelidade - pontosAtuais);
+                            // Progresso Dotado: +1 selo de boas-vindas já carimbado (ex: 6 espaços, mesmas 5 compras)
+                            const selosExibidos = pontosAtuais + 1;
+                            const totalEspacos = metaFidelidade + 1;
+                            let bolinhasVerdes = '🟢'.repeat(selosExibidos);
+                            let bolinhasVermelhas = '🔴'.repeat(Math.max(0, totalEspacos - selosExibidos));
                             
                             // Avisa o cliente educadamente se a compra não pontuou
                             if (Number(valorFinal) < minPonto) {
-                                resumo += `\n\n⚠️ *Aviso de Fidelidade:*\nEsta compra não atingiu o mínimo de R$ ${minPonto.toFixed(2).replace('.', ',')} para pontuar.\nSeu progresso continua: ${bolinhasVerdes}${bolinhasVermelhas}\n`;
+                                resumo += `\n\n⚠️ *Aviso de Fidelidade:*\nEsta compra não atingiu o mínimo de R$ ${minPonto.toFixed(2).replace('.', ',')} para pontuar.\nSeu progresso continua: ${bolinhasVerdes}${bolinhasVermelhas} (${selosExibidos}/${totalEspacos})\n`;
                             } else {
-                                resumo += `\n\n🎁 *Seu Progresso de Fidelidade:*\n${bolinhasVerdes}${bolinhasVermelhas}\n`;
+                                resumo += `\n\n🎁 *Seu Progresso de Fidelidade (${selosExibidos}/${totalEspacos}):*\n${bolinhasVerdes}${bolinhasVermelhas}\n`;
                             }
 
                             if (pontosAtuais === metaFidelidade && pontosTotais > 0 && Number(valorFinal) >= minPonto) {
@@ -1440,14 +1473,17 @@ app.put('/api/vendas/:id/status', async (req, res) => {
                             let pontosAtuais = pontosTotais % metaFidelidade; 
                             if (pontosAtuais === 0 && pontosTotais > 0) pontosAtuais = metaFidelidade;
 
-                            let bolinhasVerdes = '🟢'.repeat(pontosAtuais);
-                            let bolinhasVermelhas = '🔴'.repeat(metaFidelidade - pontosAtuais);
+                            // Progresso Dotado: +1 selo de boas-vindas já carimbado (ex: 6 espaços, mesmas 5 compras)
+                            const selosExibidos = pontosAtuais + 1;
+                            const totalEspacos = metaFidelidade + 1;
+                            let bolinhasVerdes = '🟢'.repeat(selosExibidos);
+                            let bolinhasVermelhas = '🔴'.repeat(Math.max(0, totalEspacos - selosExibidos));
 
                             // Avisa o cliente educadamente se a compra não pontuou
                             if (Number(venda.valor_total) < minPonto) {
-                                resumo += `\n\n⚠️ *Aviso de Fidelidade:*\nEsta compra não atingiu o mínimo de R$ ${minPonto.toFixed(2).replace('.', ',')} para pontuar.\nSeu progresso continua: ${bolinhasVerdes}${bolinhasVermelhas}\n`;
+                                resumo += `\n\n⚠️ *Aviso de Fidelidade:*\nEsta compra não atingiu o mínimo de R$ ${minPonto.toFixed(2).replace('.', ',')} para pontuar.\nSeu progresso continua: ${bolinhasVerdes}${bolinhasVermelhas} (${selosExibidos}/${totalEspacos})\n`;
                             } else {
-                                resumo += `\n\n🎁 *Seu Progresso de Fidelidade:*\n${bolinhasVerdes}${bolinhasVermelhas}\n`;
+                                resumo += `\n\n🎁 *Seu Progresso de Fidelidade (${selosExibidos}/${totalEspacos}):*\n${bolinhasVerdes}${bolinhasVermelhas}\n`;
                             }
                             
                             if (pontosAtuais === metaFidelidade && pontosTotais > 0 && Number(venda.valor_total) >= minPonto) {
@@ -5256,6 +5292,169 @@ app.get('/api/relatorios/ritmo-hoje', verificarToken, async (req, res) => {
     } catch (e) {
         console.error("Erro no Radar de Ritmo:", e);
         res.status(500).json({ erro: "Erro ao calcular o radar de ritmo do dia." });
+    }
+});
+
+// ==========================================
+// 🌦️ TERMÔMETRO LOCAL (QUATIS / PORTO REAL) COM CACHE DE 30 MIN
+// ==========================================
+let cacheClimaLocal = { dados: null, expiraEm: 0 };
+
+app.get('/api/clima', async (req, res) => {
+    try {
+        if (cacheClimaLocal.dados && Date.now() < cacheClimaLocal.expiraEm) {
+            return res.json(cacheClimaLocal.dados);
+        }
+
+        // Coordenadas centrais entre Quatis e Porto Real - RJ (Open-Meteo gratuito, sem API key)
+        const url = 'https://api.open-meteo.com/v1/forecast?latitude=-22.4067&longitude=-44.2581&current=temperature_2m,weather_code&timezone=America%2FSao_Paulo';
+        const resp = await fetch(url);
+        const json = await resp.json();
+
+        const temp = Number(json?.current?.temperature_2m);
+        const codigo = Number(json?.current?.weather_code || 0);
+        const chovendo = (codigo >= 51 && codigo <= 67) || (codigo >= 80 && codigo <= 99);
+
+        let perfil = 'normal';
+        if (!isNaN(temp)) {
+            if (temp >= 28 && !chovendo) perfil = 'calor';
+            else if (temp <= 22 || chovendo) perfil = 'frio_chuva';
+        }
+
+        const resultado = {
+            temperatura: isNaN(temp) ? null : Math.round(temp),
+            chovendo,
+            perfil
+        };
+
+        cacheClimaLocal = { dados: resultado, expiraEm: Date.now() + 30 * 60 * 1000 };
+        res.json(resultado);
+    } catch (e) {
+        res.json({ temperatura: null, chovendo: false, perfil: 'normal' });
+    }
+});
+
+// ==========================================
+// 📊 PAINEL SEMANAL DE VALIDAÇÃO (KPIs DO DELIVERY 2027)
+// ==========================================
+app.get('/api/relatorios/kpis-delivery-semanal', verificarToken, async (req, res) => {
+    try {
+        const dias = Math.min(90, Math.max(1, parseInt(req.query.dias, 10) || 7));
+
+        const hojeRes = await pool.query(`SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'America/Sao_Paulo')::date AS hoje`);
+        const hoje = hojeRes.rows[0].hoje;
+
+        const calcularPeriodo = async (offsetInicioDias, offsetFimDias) => {
+            // 1. Sessões únicas que abriram o cardápio online
+            const sessoesRes = await pool.query(`
+                SELECT COUNT(DISTINCT sessao_id) AS total
+                FROM funil_eventos
+                WHERE evento = 'Visitou o Cardápio'
+                  AND sessao_id IS NOT NULL
+                  AND (data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN ($1::date - $2::int) AND ($1::date - $3::int)
+            `, [hoje, offsetInicioDias, offsetFimDias]);
+            const sessoes = parseInt(sessoesRes.rows[0]?.total, 10) || 0;
+
+            // 2. Vendas do período (Site Próprio, Marketplaces, WhatsApp e Pix Online)
+            const vendasRes = await pool.query(`
+                SELECT
+                    COUNT(*) FILTER (
+                        WHERE status NOT ILIKE '%cancelad%'
+                          AND LOWER(TRIM(COALESCE(status, ''))) != 'aguardando pagamento'
+                          AND (origem = 'Delivery' OR origem = 'Balcão (App)' OR origem ILIKE '%Cardápio%' OR origem ILIKE '%Online%')
+                    ) AS pedidos_site,
+                    COALESCE(SUM(valor_total) FILTER (
+                        WHERE status NOT ILIKE '%cancelad%'
+                          AND LOWER(TRIM(COALESCE(status, ''))) != 'aguardando pagamento'
+                          AND (origem = 'Delivery' OR origem = 'Balcão (App)' OR origem ILIKE '%Cardápio%' OR origem ILIKE '%Online%')
+                    ), 0) AS faturamento_site,
+                    COUNT(*) FILTER (
+                        WHERE status NOT ILIKE '%cancelad%'
+                          AND LOWER(TRIM(COALESCE(status, ''))) != 'aguardando pagamento'
+                          AND (origem ILIKE '%iFood%' OR origem ILIKE '%Aiqfome%' OR origem ILIKE '%99Food%' OR origem ILIKE '%Keeta%')
+                    ) AS pedidos_marketplaces,
+                    COUNT(*) FILTER (
+                        WHERE status NOT ILIKE '%cancelad%'
+                          AND LOWER(TRIM(COALESCE(status, ''))) != 'aguardando pagamento'
+                          AND origem ILIKE '%WhatsApp%'
+                    ) AS pedidos_whatsapp,
+                    COUNT(*) FILTER (
+                        WHERE transacao_id IS NOT NULL AND TRIM(transacao_id) != '' AND forma_pagamento ILIKE '%pix%'
+                    ) AS pix_iniciados,
+                    COUNT(*) FILTER (
+                        WHERE transacao_id IS NOT NULL AND TRIM(transacao_id) != '' AND forma_pagamento ILIKE '%pix%'
+                          AND status NOT ILIKE '%cancelad%'
+                          AND LOWER(TRIM(COALESCE(status, ''))) != 'aguardando pagamento'
+                    ) AS pix_confirmados
+                FROM vendas
+                WHERE (data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN ($1::date - $2::int) AND ($1::date - $3::int)
+            `, [hoje, offsetInicioDias, offsetFimDias]);
+
+            const v = vendasRes.rows[0] || {};
+            const pedidosSite = parseInt(v.pedidos_site, 10) || 0;
+            const faturamentoSite = parseFloat(v.faturamento_site) || 0;
+            const pedidosMarketplaces = parseInt(v.pedidos_marketplaces, 10) || 0;
+            const pedidosWhatsapp = parseInt(v.pedidos_whatsapp, 10) || 0;
+            const deliveryTotal = pedidosSite + pedidosMarketplaces + pedidosWhatsapp;
+            const pixIniciados = parseInt(v.pix_iniciados, 10) || 0;
+            const pixConfirmados = parseInt(v.pix_confirmados, 10) || 0;
+
+            return {
+                sessoes,
+                pedidos_site: pedidosSite,
+                faturamento_site: Number(faturamentoSite.toFixed(2)),
+                cvr_pct: sessoes > 0 ? Number(((pedidosSite / sessoes) * 100).toFixed(1)) : 0,
+                ticket_medio_site: pedidosSite > 0 ? Number((faturamentoSite / pedidosSite).toFixed(2)) : 0,
+                pedidos_marketplaces: pedidosMarketplaces,
+                pedidos_whatsapp: pedidosWhatsapp,
+                delivery_total: deliveryTotal,
+                fatia_canal_proprio_pct: deliveryTotal > 0 ? Number(((pedidosSite / deliveryTotal) * 100).toFixed(1)) : 0,
+                pix_iniciados: pixIniciados,
+                pix_confirmados: pixConfirmados,
+                taxa_pix_pct: pixIniciados > 0 ? Number(((pixConfirmados / pixIniciados) * 100).toFixed(1)) : null
+            };
+        };
+
+        const atual = await calcularPeriodo(dias - 1, 0);
+        const anterior = await calcularPeriodo((dias * 2) - 1, dias);
+
+        // 3. Recompra em 30 dias (Clientes com >= 2 pedidos nos últimos 30 dias / Base ativa de 30 dias)
+        const recompraRes = await pool.query(`
+            WITH clientes_30d AS (
+                SELECT
+                    regexp_replace(regexp_replace(COALESCE(cliente_telefone, ''), '\\D', '', 'g'), '^55(?=\\d{10,11}$)', '') AS tel,
+                    COUNT(*) AS qtd_pedidos
+                FROM vendas
+                WHERE status NOT ILIKE '%cancelad%'
+                  AND LOWER(TRIM(COALESCE(status, ''))) != 'aguardando pagamento'
+                  AND cliente_telefone IS NOT NULL AND TRIM(cliente_telefone) != ''
+                  AND (data_hora AT TIME ZONE 'UTC' AT TIME ZONE 'America/Sao_Paulo')::date >= ($1::date - 29)
+                GROUP BY tel
+                HAVING regexp_replace(regexp_replace(COALESCE(cliente_telefone, ''), '\\D', '', 'g'), '^55(?=\\d{10,11}$)', '') != ''
+            )
+            SELECT
+                COUNT(*) AS base_ativa,
+                COUNT(*) FILTER (WHERE qtd_pedidos >= 2) AS recorrentes
+            FROM clientes_30d
+        `, [hoje]);
+
+        const baseAtiva30d = parseInt(recompraRes.rows[0]?.base_ativa, 10) || 0;
+        const recorrentes30d = parseInt(recompraRes.rows[0]?.recorrentes, 10) || 0;
+        const recompra30dPct = baseAtiva30d > 0 ? Number(((recorrentes30d / baseAtiva30d) * 100).toFixed(1)) : 0;
+
+        res.json({
+            dias,
+            atual,
+            anterior,
+            recompra_30d: {
+                base_ativa: baseAtiva30d,
+                recorrentes: recorrentes30d,
+                taxa_pct: recompra30dPct
+            }
+        });
+    } catch (e) {
+        console.error("Erro ao calcular KPIs semanais do Delivery:", e);
+        res.status(500).json({ erro: "Erro ao calcular KPIs semanais do Delivery." });
     }
 });
 
