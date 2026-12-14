@@ -1717,10 +1717,16 @@ app.get('/api/ranking', async (req, res) => {
 });
 
 // ==========================================
-// 🏆 NOVO: RANKING DOS TOP 3 ADICIONAIS MAIS VENDIDOS
+// 🏆 NOVO: RANKING DOS TOP 3 ADICIONAIS MAIS VENDIDOS (COM CACHE DE 10 MIN)
 // ==========================================
+let cacheRankingAdicionais = { dados: null, expiraEm: 0 };
+
 app.get('/api/ranking/adicionais', async (req, res) => {
     try {
+        if (cacheRankingAdicionais.dados && Date.now() < cacheRankingAdicionais.expiraEm) {
+            return res.json(cacheRankingAdicionais.dados);
+        }
+
         const vendasQuery = await pool.query(`SELECT itens FROM vendas WHERE status NOT ILIKE '%cancelad%'`);
         const contagem = {};
         
@@ -1750,7 +1756,8 @@ app.get('/api/ranking/adicionais', async (req, res) => {
             .sort((a, b) => b[1] - a[1])
             .slice(0, 3)
             .map(entry => entry[0]);
-            
+
+        cacheRankingAdicionais = { dados: top3, expiraEm: Date.now() + 10 * 60 * 1000 };
         res.json(top3);
     } catch (e) {
         console.error("Erro no ranking de adicionais:", e);
