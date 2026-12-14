@@ -411,6 +411,10 @@ pool.connect()
         await pool.query("ALTER TABLE produtos ADD COLUMN IF NOT EXISTS is_combo BOOLEAN DEFAULT false");
         await pool.query("ALTER TABLE produtos ADD COLUMN IF NOT EXISTS combo_itens JSONB DEFAULT '[]'");
 
+        // 📍 NOVO: Coordenadas exatas do GPS do cliente para o App do Entregador
+        await pool.query("ALTER TABLE vendas ADD COLUMN IF NOT EXISTS cliente_lat DECIMAL(10,7) DEFAULT NULL");
+        await pool.query("ALTER TABLE vendas ADD COLUMN IF NOT EXISTS cliente_lng DECIMAL(10,7) DEFAULT NULL");
+
         // 🛠️ AUTO-CURA AMPLIADA: Sincroniza os contadores de IDs para todas as tabelas de alto fluxo
         try {
             const tabelasCriticas = ['produtos', 'grupos_adicionais', 'categorias', 'insumos', 'bairros', 'cidades', 'fin_lancamentos', 'vendas', 'controle_caixa', 'movimentacoes_caixa', 'funil_eventos', 'fin_categorias', 'fin_contas_bancarias'];
@@ -795,7 +799,7 @@ function isPromocaoAtivaServidor(p) {
 
 app.post('/api/vendas', async (req, res) => { 
     try { 
-        let { produto_nome, valor_total, total, forma_pagamento, itens, status, cliente_nome, cliente_telefone, cliente_endereco, origem, observacoes, transacao_id, taxa_entrega, desconto, cupom_usado, pagamentos_detalhes, bairro_entrega, cidade_entrega } = req.body;
+        let { produto_nome, valor_total, total, forma_pagamento, itens, status, cliente_nome, cliente_telefone, cliente_endereco, origem, observacoes, transacao_id, taxa_entrega, desconto, cupom_usado, pagamentos_detalhes, bairro_entrega, cidade_entrega, cliente_lat, cliente_lng } = req.body;
         let valorFinal = Number(valor_total || total || 0);
         let origemFinal = origem || 'Balcão';
         let taxaCalculada = Number(taxa_entrega) || 0;
@@ -1088,11 +1092,17 @@ app.post('/api/vendas', async (req, res) => {
             }
         });
 
-        // 👇 AQUI ENSINAMOS O BANCO A GUARDAR A VENDA (Usando taxaCalculada)
+        // 📍 Valida coordenadas GPS (se o cliente usou localização no checkout)
+        const latNum = (cliente_lat !== undefined && cliente_lat !== null && cliente_lat !== '') ? Number(cliente_lat) : null;
+        const lngNum = (cliente_lng !== undefined && cliente_lng !== null && cliente_lng !== '') ? Number(cliente_lng) : null;
+        const latFinal = (latNum !== null && !isNaN(latNum) && latNum >= -90 && latNum <= 90) ? latNum : null;
+        const lngFinal = (lngNum !== null && !isNaN(lngNum) && lngNum >= -180 && lngNum <= 180) ? lngNum : null;
+
+        // 👇 AQUI ENSINAMOS O BANCO A GUARDAR A VENDA (Usando taxaCalculada + GPS exato)
         await pool.query(
-            `INSERT INTO vendas (produto_nome, valor_total, forma_pagamento, itens, status, cliente_nome, cliente_telefone, cliente_endereco, origem, observacoes, transacao_id, numero_diario, data_diaria, taxa_entrega, desconto, cupom_usado, custo_real, pagamentos_detalhes) 
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CURRENT_DATE, $13, $14, $15, $16, $17)`, 
-            [produto_nome, valorFinal, forma_pagamento, JSON.stringify(itensParsed), status || 'Concluída', cliente_nome, cliente_telefone, cliente_endereco, origemFinal, observacoes || '', transacao_id || null, numeroDiario, taxaCalculada, desconto || 0, cupom_usado || null, custoRealTotal, pagamentos_detalhes ? JSON.stringify(pagamentos_detalhes) : null]
+            `INSERT INTO vendas (produto_nome, valor_total, forma_pagamento, itens, status, cliente_nome, cliente_telefone, cliente_endereco, origem, observacoes, transacao_id, numero_diario, data_diaria, taxa_entrega, desconto, cupom_usado, custo_real, pagamentos_detalhes, cliente_lat, cliente_lng) 
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CURRENT_DATE, $13, $14, $15, $16, $17, $18, $19)`, 
+            [produto_nome, valorFinal, forma_pagamento, JSON.stringify(itensParsed), status || 'Concluída', cliente_nome, cliente_telefone, cliente_endereco, origemFinal, observacoes || '', transacao_id || null, numeroDiario, taxaCalculada, desconto || 0, cupom_usado || null, custoRealTotal, pagamentos_detalhes ? JSON.stringify(pagamentos_detalhes) : null, latFinal, lngFinal]
         );
 
         // 🛒 RECUPERAÇÃO DE CARRINHO: Se o pedido foi concluído (não é Pix pendente), marca o carrinho como convertido
