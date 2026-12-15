@@ -882,6 +882,7 @@ app.post('/api/vendas', async (req, res) => {
 
                 // Recalcula adicionais oficiais do item
                 let somaAdicOficial = 0;
+                const contagemPorAdicional = {};
                 if (Array.isArray(item.escolhas) && item.escolhas.length > 0) {
                     for (let esc of item.escolhas) {
                         const gId = esc.grupoId ? Number(esc.grupoId) : (esc.secaoId ? Number(String(esc.secaoId).split('_')[2]) : null);
@@ -895,6 +896,15 @@ app.post('/api/vendas', async (req, res) => {
                                 const temPromoOpt = opt.em_promocao === true && opt.preco_promocional !== undefined && opt.preco_promocional !== null && !isNaN(Number(opt.preco_promocional));
                                 const precoOpt = temPromoOpt ? Number(opt.preco_promocional) : (Number(opt.preco) || 0);
                                 const qtdOpt = Math.max(1, parseInt(esc.quantidade) || 1);
+
+                                // 🛡️ Trava antifraude: respeita o limite máximo configurado no adicional
+                                const chaveContagem = `${esc.secaoId || gId}::${nomeEscLimpo}`;
+                                contagemPorAdicional[chaveContagem] = (contagemPorAdicional[chaveContagem] || 0) + qtdOpt;
+                                const limiteItemOficial = Number(opt.limite_max) || 0;
+                                if (limiteItemOficial > 0 && contagemPorAdicional[chaveContagem] > limiteItemOficial) {
+                                    return res.status(400).json({ erro: `O adicional "${opt.nome}" permite no máximo ${limiteItemOficial} unidade(s) por item.` });
+                                }
+
                                 somaAdicOficial += precoOpt * qtdOpt;
                             }
                         }
