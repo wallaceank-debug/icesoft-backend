@@ -1054,15 +1054,44 @@ app.post('/api/vendas', async (req, res) => {
             cupom_usado = cupomOficial;
             valorFinal = Number(Math.max(0, (subtotalOficial - desconto) + taxaCalculada).toFixed(2));
 
-            // Mantém pagamentos_detalhes coerente com o total oficial
-            if (pagamentos_detalhes && typeof pagamentos_detalhes === 'object' && !String(forma_pagamento || '').includes('+')) {
-                const fpLow = String(forma_pagamento || '').toLowerCase();
-                pagamentos_detalhes = {
-                    dinheiro: fpLow.includes('dinheiro') ? valorFinal : 0,
-                    pix: fpLow.includes('pix') ? valorFinal : 0,
-                    cartao: (fpLow.includes('cartão') || fpLow.includes('cartao')) ? valorFinal : 0,
-                    outros: (!fpLow.includes('dinheiro') && !fpLow.includes('pix') && !fpLow.includes('cartão') && !fpLow.includes('cartao')) ? valorFinal : 0
-                };
+            // Mantém pagamentos_detalhes e forma_pagamento coerentes com o total oficial
+            if (pagamentos_detalhes && typeof pagamentos_detalhes === 'object') {
+                const ehDividido = String(forma_pagamento || '').includes('+');
+                if (!ehDividido) {
+                    const fpLow = String(forma_pagamento || '').toLowerCase();
+                    pagamentos_detalhes = {
+                        dinheiro: fpLow.includes('dinheiro') ? valorFinal : 0,
+                        pix: fpLow.includes('pix') ? valorFinal : 0,
+                        cartao: (fpLow.includes('cartão') || fpLow.includes('cartao')) ? valorFinal : 0,
+                        outros: (!fpLow.includes('dinheiro') && !fpLow.includes('pix') && !fpLow.includes('cartão') && !fpLow.includes('cartao')) ? valorFinal : 0
+                    };
+                } else {
+                    const partesFp = String(forma_pagamento || '').split(' + ');
+                    const somaAtual = (Number(pagamentos_detalhes.dinheiro) || 0) + (Number(pagamentos_detalhes.pix) || 0) + (Number(pagamentos_detalhes.cartao) || 0) + (Number(pagamentos_detalhes.outros) || 0);
+                    if (partesFp.length === 2 && Math.abs(somaAtual - valorFinal) > 0.01) {
+                        const extrairNome = (txt) => String(txt || '').split(' (R$')[0].trim();
+                        const extrairVal = (txt) => {
+                            const m = String(txt || '').match(/R\$\s*([\d.,]+)/);
+                            return m ? (parseFloat(m[1].replace(/\./g, '').replace(',', '.')) || 0) : 0;
+                        };
+                        const met1 = extrairNome(partesFp[0]);
+                        const met2 = extrairNome(partesFp[1]);
+                        let val1 = Number(Math.min(valorFinal, Math.max(0, extrairVal(partesFp[0]))).toFixed(2));
+                        let val2 = Number(Math.max(0, valorFinal - val1).toFixed(2));
+                        const novosDetalhes = { dinheiro: 0, pix: 0, cartao: 0, outros: 0 };
+                        const somarGaveta = (m, v) => {
+                            const low = m.toLowerCase();
+                            if (low.includes('dinheiro')) novosDetalhes.dinheiro = Number((novosDetalhes.dinheiro + v).toFixed(2));
+                            else if (low.includes('pix')) novosDetalhes.pix = Number((novosDetalhes.pix + v).toFixed(2));
+                            else if (low.includes('cartão') || low.includes('cartao')) novosDetalhes.cartao = Number((novosDetalhes.cartao + v).toFixed(2));
+                            else novosDetalhes.outros = Number((novosDetalhes.outros + v).toFixed(2));
+                        };
+                        somarGaveta(met1, val1);
+                        somarGaveta(met2, val2);
+                        pagamentos_detalhes = novosDetalhes;
+                        forma_pagamento = `${met1} (R$ ${val1.toFixed(2).replace('.', ',')}) + ${met2} (R$ ${val2.toFixed(2).replace('.', ',')})`;
+                    }
+                }
             }
         } else {
             // 🚀 PROMOÇÃO: Frete Grátis Porto Real (mantido para pedidos lançados internamente pela equipe)
@@ -1109,11 +1138,12 @@ app.post('/api/vendas', async (req, res) => {
         const lngFinal = (lngNum !== null && !isNaN(lngNum) && lngNum >= -180 && lngNum <= 180) ? lngNum : null;
 
         // 👇 AQUI ENSINAMOS O BANCO A GUARDAR A VENDA (Usando taxaCalculada + GPS exato)
-        await pool.query(
+        const vendaInserida = await pool.query(
             `INSERT INTO vendas (produto_nome, valor_total, forma_pagamento, itens, status, cliente_nome, cliente_telefone, cliente_endereco, origem, observacoes, transacao_id, numero_diario, data_diaria, taxa_entrega, desconto, cupom_usado, custo_real, pagamentos_detalhes, cliente_lat, cliente_lng) 
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CURRENT_DATE, $13, $14, $15, $16, $17, $18, $19)`, 
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CURRENT_DATE, $13, $14, $15, $16, $17, $18, $19) RETURNING id`, 
             [produto_nome, valorFinal, forma_pagamento, JSON.stringify(itensParsed), status || 'Concluída', cliente_nome, cliente_telefone, cliente_endereco, origemFinal, observacoes || '', transacao_id || null, numeroDiario, taxaCalculada, desconto || 0, cupom_usado || null, custoRealTotal, pagamentos_detalhes ? JSON.stringify(pagamentos_detalhes) : null, latFinal, lngFinal]
         );
+        const vendaCriadaId = vendaInserida.rows[0]?.id || null;
 
         // 🛒 RECUPERAÇÃO DE CARRINHO: Se o pedido foi concluído (não é Pix pendente), marca o carrinho como convertido
         if (cliente_telefone && status !== 'Aguardando Pagamento') {
@@ -1330,7 +1360,17 @@ app.post('/api/vendas', async (req, res) => {
                 }
             } catch (errZap) {}
         }
-        res.status(201).json({ sucesso: true });
+        let valorPixOficial = valorFinal;
+        if (String(forma_pagamento || '').includes('+') && pagamentos_detalhes && Number(pagamentos_detalhes.pix) > 0) {
+            valorPixOficial = Number(Number(pagamentos_detalhes.pix).toFixed(2));
+        }
+
+        res.status(201).json({
+            sucesso: true,
+            venda_id: vendaCriadaId,
+            valor_total: valorFinal,
+            valor_pix: valorPixOficial
+        });
     } catch (erroGeral) { res.status(500).json({ erro: "Erro interno" }); }
 });
 
@@ -3019,19 +3059,41 @@ app.post('/api/pagamento/pix', async (req, res) => {
         const mpToken = (await pool.query("SELECT valor FROM configuracoes WHERE chave = 'mp_access_token'")).rows[0]?.valor;
         if (!mpToken) return res.status(400).json({ erro: "Mercado Pago não configurado." });
 
-        // 🛡️ VACINA DA DÍZIMA: Força o número a ter apenas 2 casas decimais antes de mandar pro banco
-        const valorFinal = Number(Number(req.body.valor).toFixed(2));
+        const vendaId = parseInt(req.body.venda_id, 10);
+        if (!vendaId) return res.status(400).json({ erro: "Pedido não identificado para gerar o Pix." });
+
+        const vendaQuery = await pool.query(
+            "SELECT id, valor_total, forma_pagamento, pagamentos_detalhes, status, cliente_nome, itens FROM vendas WHERE id = $1 LIMIT 1",
+            [vendaId]
+        );
+        const venda = vendaQuery.rows[0];
+        if (!venda) return res.status(404).json({ erro: "Pedido não encontrado." });
+        if (venda.status !== 'Aguardando Pagamento') {
+            return res.status(400).json({ erro: "Este pedido não está aguardando pagamento Pix." });
+        }
+
+        // 🛡️ FONTE ÚNICA DA VERDADE: O valor do Pix sempre sai direto do pedido oficial no banco
+        let valorFinal = Number(venda.valor_total) || 0;
+        const ehDividido = String(venda.forma_pagamento || '').includes('+');
+        if (ehDividido && venda.pagamentos_detalhes) {
+            const pd = typeof venda.pagamentos_detalhes === 'string'
+                ? JSON.parse(venda.pagamentos_detalhes)
+                : venda.pagamentos_detalhes;
+            if (Number(pd.pix) > 0) valorFinal = Number(pd.pix);
+        }
+        valorFinal = Number(valorFinal.toFixed(2));
         if (valorFinal <= 0) return res.status(400).json({ erro: "Valor inválido para Pix." });
 
         // 🛡️ Prevenção 1: Sanitização do Nome (Remove emojis e caracteres estranhos)
-        let nomeLimpo = req.body.cliente_nome ? req.body.cliente_nome.trim().replace(/[^a-zA-ZÀ-ÿ\s]/g, '') : "Cliente";
+        const nomeBase = venda.cliente_nome || req.body.cliente_nome || "Cliente";
+        let nomeLimpo = String(nomeBase).trim().replace(/[^a-zA-ZÀ-ÿ\s]/g, '');
         if (nomeLimpo.length < 2) nomeLimpo = "Cliente Icesoft";
 
         // 🛡️ Prevenção 2: E-mail Dinâmico para fugir do Anti-Spam
         const emailDinamico = `pedido.${Date.now()}@icesoft.com.br`;
 
-        // 🛡️ Prevenção 3: Chave de segurança à prova de colisões
-        const chaveSeguranca = "ICE-" + Date.now() + "-" + Math.floor(Math.random() * 10000);
+        // 🛡️ Prevenção 3: Chave de segurança amarrada ao pedido
+        const chaveSeguranca = `ICE-${venda.id}-${Date.now()}`;
 
         const mpResponse = await fetch('https://api.mercadopago.com/v1/payments', {
             method: 'POST',
@@ -3042,7 +3104,8 @@ app.post('/api/pagamento/pix', async (req, res) => {
             },
             body: JSON.stringify({ 
                 transaction_amount: valorFinal, 
-                description: "Pedido Icesoft Delivery", 
+                description: `Pedido Icesoft Delivery #${venda.id}`,
+                external_reference: String(venda.id),
                 payment_method_id: "pix", 
                 payer: { 
                     email: emailDinamico, 
@@ -3055,12 +3118,38 @@ app.post('/api/pagamento/pix', async (req, res) => {
         
         if (data.error || !data.point_of_interaction) {
             console.error("⚠️ Recusa do Mercado Pago:", data);
-            return res.status(500).json({ erro: "Falha ao gerar o Pix." });
+            // Cancela o pedido recém-criado e devolve o estoque caso o Mercado Pago recuse
+            await pool.query("UPDATE vendas SET status = 'Cancelada (Falha ao Gerar Pix)' WHERE id = $1 AND status = 'Aguardando Pagamento'", [venda.id]);
+            try {
+                let itensComprados = typeof venda.itens === 'string' ? JSON.parse(venda.itens) : (venda.itens || []);
+                let mapDevInsumos = {};
+                itensComprados.forEach(item => {
+                    let qtdP = Number(item.quantidade) || 1;
+                    if (Array.isArray(item.insumos)) {
+                        item.insumos.forEach(ins => {
+                            if (ins.id_insumo) mapDevInsumos[ins.id_insumo] = (mapDevInsumos[ins.id_insumo] || 0) + (Number(ins.qtd) * qtdP);
+                        });
+                    }
+                });
+                for (let idIns in mapDevInsumos) {
+                    await pool.query("UPDATE insumos SET estoque = estoque + $1 WHERE id = $2", [mapDevInsumos[idIns], idIns]);
+                }
+                for (let item of itensComprados) {
+                    if (item.produtoId) {
+                        await pool.query("UPDATE produtos SET estoque = estoque + $1, ativo = true WHERE id = $2 AND controlar_estoque = true AND estoque IS NOT NULL", [Number(item.quantidade) || 1, item.produtoId]);
+                    }
+                }
+            } catch (errDev) {}
+            return res.status(500).json({ erro: "Falha ao gerar o Pix no Mercado Pago." });
         }
+
+        // 🔗 Vincula o ID da transação do Mercado Pago direto no pedido oficial
+        await pool.query("UPDATE vendas SET transacao_id = $1 WHERE id = $2", [String(data.id), venda.id]);
         
         res.json({ 
             sucesso: true, 
-            transacao_id: data.id, 
+            transacao_id: data.id,
+            valor_cobrado: valorFinal,
             qr_code_base64: data.point_of_interaction.transaction_data.qr_code_base64, 
             qr_code_copia_cola: data.point_of_interaction.transaction_data.qr_code 
         });
@@ -3085,8 +3174,8 @@ async function aprovarPedidoPixNoSistema(transacaoId, origemConfirmacao, valorPa
                 const pd = typeof vCheck.pagamentos_detalhes === 'string' ? JSON.parse(vCheck.pagamentos_detalhes) : vCheck.pagamentos_detalhes;
                 if (Number(pd.pix) > 0) esperadoPix = Number(pd.pix);
             }
-            if (Number(valorPagoMP) < (esperadoPix - 0.05)) {
-                console.error(`🚨 ALERTA ANTIFRAUDE PIX (${transacaoId}): Pago R$ ${valorPagoMP}, mas o pedido exige R$ ${esperadoPix}! Bloqueado.`);
+            if (Math.abs(Number(valorPagoMP) - esperadoPix) > 0.05) {
+                console.error(`🚨 ALERTA DIVERGÊNCIA PIX (${transacaoId}): Pago R$ ${valorPagoMP}, mas o pedido exige R$ ${esperadoPix}! Bloqueado.`);
                 return false;
             }
         }
@@ -4590,7 +4679,6 @@ setInterval(async () => {
         const queryFantasma = `
             SELECT id, itens, numero_diario FROM vendas 
             WHERE forma_pagamento ILIKE '%pix%' 
-            AND transacao_id IS NOT NULL 
             AND status = 'Aguardando Pagamento'
             AND status NOT IN ('Pendente Delivery', 'A Preparar', 'Saiu p/ Entrega', 'Pronto para Retirada', 'Entregue', 'Concluída') 
             AND status NOT ILIKE '%cancelad%'
